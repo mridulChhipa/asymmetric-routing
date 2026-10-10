@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ipv4_header.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -122,12 +124,61 @@ public:
   [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
 };
 
+// A received packet that passed both the IPv4 and the TCP checksum.
+struct ReceivedPacket
+{
+  IPv4Header ip_header;
+  TCPSegment segment;
+};
+
+// The addresses and ports that identify a connection.
+// Addresses are in network byte order and ports in host order.
+struct Endpoints
+{
+  std::uint16_t local_port;
+  // Unset while waiting for a SYN: any local address and any peer then match
+  std::optional<std::uint32_t> local_ip;
+  std::optional<std::uint32_t> remote_ip;
+  std::optional<std::uint16_t> remote_port;
+
+  // Whether a received packet was sent by the remote end to the local end.
+  [[nodiscard]] bool matches(const ReceivedPacket &packet) const noexcept;
+};
+
 class TCPConnection
 {
+  // Raw socket: we build the IPv4 header of everything sent on it
+  int socket_fd;
+  // From the MSS option of the peer's SYN or SYN-ACK
+  std::optional<std::uint16_t> peer_mss;
+  // Unset until a port or the endpoints are set: no packet then belongs to us
+  std::optional<Endpoints> endpoints;
 
 public:
   TCPConnection();
   ~TCPConnection();
 
+  TCPConnection(const TCPConnection &) = delete;
+  TCPConnection &operator=(const TCPConnection &) = delete;
+
   void sendPacket(const std::string &srcIP, const std::string &dstIP, uint16_t srcPort, uint16_t dstPort, const std::string &payload);
+
+  // Checks a whole received packet, IPv4 header included. Returns nothing if it
+  // is not TCP, is malformed, or fails the IPv4 or the TCP checksum.
+  [[nodiscard]] static std::optional<ReceivedPacket> validate(std::span<const std::byte> packet);
+
+  // Accepts any packet sent to `local_port`, whatever the addresses and the
+  // peer's port: for a server waiting for a SYN.
+  void setLocalPort(std::uint16_t local_port) noexcept;
+
+  // Accepts only packets from `remote_ip`:`remote_port` to `local_ip`:`local_port`.
+  // Addresses are in network byte order (as in `in_addr::s_addr`).
+  void setEndpoints(std::uint32_t local_ip, std::uint16_t local_port, std::uint32_t remote_ip, std::uint16_t remote_port) noexcept;
+
+  // Waits for one packet. Returns nothing if it was invalid or does not belong
+  // to this connection and so was dropped: call again for the next one.
+  [[nodiscard]] std::optional<ReceivedPacket> receive();
+
+  // The most payload a data segment to the peer may carry.
+  [[nodiscard]] std::size_t maxPayload() const noexcept;
 };
