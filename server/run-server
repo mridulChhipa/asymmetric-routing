@@ -1,0 +1,5 @@
+#!/bin/sh
+# Starts the HTTP server from any working directory. A relative -d document
+# root stays relative to the caller's directory.
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec "$root/build/http-server" "$@"
