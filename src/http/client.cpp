@@ -320,7 +320,7 @@ std::optional<std::vector<std::byte>> decodeBody(const ResponseHead &head, std::
           return std::nullopt; // Invalid hex character
       }
 
-      // A size of 0 indicates the end of the body[cite: 9]
+      // A size of 0 indicates the end of the body
       if (chunk_size == 0)
         break;
 
@@ -393,7 +393,6 @@ int main(int argc, char *argv[])
     return 2;
 
   const auto request = buildRequest(*url);
-  (void)request;
 
   // One source port for this connection, chosen just before the handshake.
   TCPConnection connection{TCPConnection::advertised_window, options->logfile};
@@ -403,6 +402,28 @@ int main(int argc, char *argv[])
     return 2;
 
   std::vector<std::byte> response;
+  try
+  {
+    const std::span<const std::byte> request_bytes{
+        reinterpret_cast<const std::byte *>(request.data()), request.size()};
+    connection.write(request_bytes);
+
+    // The request carries Connection: close, so the server ends the body by
+    // closing the connection: read until the peer's stream is finished.
+    while (true)
+    {
+      const auto chunk = connection.read();
+      if (chunk.empty())
+        break;
+      response.insert(response.end(), chunk.begin(), chunk.end());
+    }
+  }
+  catch (const std::exception &)
+  {
+    // A reset, a timeout, or any other transfer failure: incomplete response.
+    connection.closeConnection();
+    return 2;
+  }
 
   const std::string raw(reinterpret_cast<const char *>(response.data()), response.size());
   const auto split = raw.find("\r\n\r\n");

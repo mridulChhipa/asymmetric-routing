@@ -47,9 +47,8 @@ struct ResponseHead
 // Returns nothing when the URL is invalid.
 [[nodiscard]] std::optional<Url> parseUrl(const std::string &url);
 
-// Resolves a hostname to an IPv4 address in network byte order.
-// An address that is already dotted decimal is returned as itself.
-// Returns nothing on DNS failure.
+// Resolves a host name or dotted-decimal address to an IPv4 address in network
+// byte order (getaddrinfo accepts both forms). Returns nothing on DNS failure.
 [[nodiscard]] std::optional<std::uint32_t> resolveHost(const std::string &host);
 
 // One HTTP/1.1 GET. The target and the Host header come from `url`.

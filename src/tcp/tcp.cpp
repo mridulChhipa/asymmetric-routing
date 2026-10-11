@@ -484,9 +484,14 @@ void TCPConnection::sendPacket(std::uint32_t seq, std::uint32_t ack, std::uint8_
   destination.sin_family = AF_INET;
   destination.sin_addr.s_addr = *remote_ip;
 
-  // A full send queue or an interruption counts as a lost packet: retransmission recovers
-  if (sendto(socket_fd, packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr *>(&destination), sizeof(destination)) < 0 && errno != ENOBUFS && errno != EINTR)
-    throw std::system_error{errno, std::generic_category(), "sendto"};
+  // A full send queue or an interruption counts as a lost packet: retransmission recovers.
+  // The segment did not leave, so it is not a SEND line.
+  if (sendto(socket_fd, packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr *>(&destination), sizeof(destination)) < 0)
+  {
+    if (errno != ENOBUFS && errno != EINTR)
+      throw std::system_error{errno, std::generic_category(), "sendto"};
+    return;
+  }
 
   writePacketLog(packet_log, "SEND", ip_header, segment.header(), payload.size(), segment.mss());
 }

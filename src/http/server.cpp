@@ -123,6 +123,12 @@ namespace
     return body;
   }
 
+  // A missing path is reported as an error by the status call. It is still "not found".
+  [[nodiscard]] bool isAbsent(const std::error_code &error)
+  {
+    return error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
+  }
+
   [[nodiscard]] Response makeResponse(const Request &request, const fs::path &docroot)
   {
     if (request.method != "GET" && request.method != "HEAD")
@@ -140,14 +146,16 @@ namespace
     fs::path file = docroot / relative;
 
     std::error_code error;
-    if (path.ends_with('/') || fs::is_directory(file, error))
-      file /= "index.html";
-    if (error)
+    const bool directory = fs::is_directory(file, error);
+    if (error && !isAbsent(error))
       throw fs::filesystem_error{"checking requested path", file, error};
+    if (path.ends_with('/') || directory)
+      file /= "index.html";
 
+    error.clear();
     if (!fs::is_regular_file(file, error))
     {
-      if (error)
+      if (error && !isAbsent(error))
         throw fs::filesystem_error{"checking requested file", file, error};
       return {404, "Not Found", "text/html", htmlBody(404, "Not Found")};
     }
