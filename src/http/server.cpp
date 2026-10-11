@@ -87,7 +87,7 @@ int main(int argc, char *argv[])
     return 2;
 
   // One connection at a time, on the `-p` port, until the process is killed.
-  TCPConnection connection;
+  TCPConnection connection{TCPConnection::advertised_window, options->logfile};
   while (true)
   {
     connection.awaitConnection(options->port);

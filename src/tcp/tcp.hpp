@@ -5,9 +5,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <stdexcept>
 #include <vector>
 
@@ -145,6 +147,7 @@ class TCPConnection
 {
   // Raw socket: we build the IPv4 header of everything sent on it
   int socket_fd;
+  std::ofstream packet_log;
   // From the MSS option of the peer's SYN or SYN-ACK
   std::optional<std::uint16_t> peer_mss;
 
@@ -266,7 +269,7 @@ public:
   static constexpr std::uint16_t advertised_window = 65535;
 
   // `receive_window` is advertised in every segment. Pass advertised_window.
-  explicit TCPConnection(std::uint16_t receive_window = advertised_window);
+  explicit TCPConnection(std::uint16_t receive_window = advertised_window, std::optional<std::string> logfile = std::nullopt);
   ~TCPConnection();
 
   TCPConnection(const TCPConnection &) = delete;

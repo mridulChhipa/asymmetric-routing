@@ -4,8 +4,10 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <iomanip>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -201,7 +203,47 @@ std::optional<TCPSegment> TCPSegment::parse(std::uint32_t src_ip, std::uint32_t 
   return TCPSegment{*header, parseMss(options), {segment.begin(), segment.end()}};
 }
 
-TCPConnection::TCPConnection(std::uint16_t receive_window)
+namespace
+{
+  std::string formatAddress(std::uint32_t address)
+  {
+    char text[INET_ADDRSTRLEN]{};
+    if (inet_ntop(AF_INET, &address, text, sizeof(text)) == nullptr)
+      throw std::system_error{errno, std::generic_category(), "inet_ntop"};
+    return text;
+  }
+
+  void writePacketLog(std::ofstream &log, const char *direction, const IPv4Header &ip_header, const TCPHeader &tcp_header, std::size_t payload_length, std::optional<std::uint16_t> mss)
+  {
+    if (!log.is_open())
+      return;
+
+    log << direction << ' '
+        << formatAddress(ip_header.source()) << ':' << tcp_header.sourcePort()
+        << " > "
+        << formatAddress(ip_header.destination()) << ':' << tcp_header.destinationPort()
+        << " ttl=" << static_cast<unsigned>(ip_header.timeToLive())
+        << " id=" << ip_header.id()
+        << " seq=" << tcp_header.sequenceNumber()
+        << " ack=" << tcp_header.acknowledgmentNumber()
+        << " flags=0x" << std::hex << std::setw(2) << std::setfill('0')
+        << static_cast<unsigned>(tcp_header.flags())
+        << std::dec << std::setfill(' ')
+        << " win=" << tcp_header.window()
+        << " len=" << payload_length
+        << " mss=";
+    if (mss)
+      log << *mss;
+    else
+      log << '-';
+    log << '\n';
+    log.flush();
+    if (!log)
+      throw std::runtime_error{"failed to write packet log"};
+  }
+}
+
+TCPConnection::TCPConnection(std::uint16_t receive_window, std::optional<std::string> logfile)
     : socket_fd{socket(AF_INET, SOCK_RAW, IPPROTO_TCP)},
       initial_seq{randomSequenceNumber()},
       next_id{1},
@@ -217,6 +259,17 @@ TCPConnection::TCPConnection(std::uint16_t receive_window)
     const int error = errno;
     close(socket_fd);
     throw std::system_error{error, std::generic_category(), "setsockopt(IP_HDRINCL)"};
+  }
+
+  if (logfile)
+  {
+    packet_log.open(*logfile, std::ios::out | std::ios::trunc);
+    if (!packet_log)
+    {
+      const int error = errno;
+      close(socket_fd);
+      throw std::system_error{error != 0 ? error : EIO, std::generic_category(), "open packet log"};
+    }
   }
 }
 
@@ -434,6 +487,8 @@ void TCPConnection::sendPacket(std::uint32_t seq, std::uint32_t ack, std::uint8_
   // A full send queue or an interruption counts as a lost packet: retransmission recovers
   if (sendto(socket_fd, packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr *>(&destination), sizeof(destination)) < 0 && errno != ENOBUFS && errno != EINTR)
     throw std::system_error{errno, std::generic_category(), "sendto"};
+
+  writePacketLog(packet_log, "SEND", ip_header, segment.header(), payload.size(), segment.mss());
 }
 
 std::optional<ReceivedPacket> TCPConnection::validate(std::span<const std::byte> packet)
@@ -532,6 +587,8 @@ std::optional<ReceivedPacket> TCPConnection::receiveFromNetwork(std::chrono::ste
     auto packet = validate(std::span{buffer}.first(static_cast<std::size_t>(received)));
     if (!packet || !belongs(*packet))
       continue;
+
+    writePacketLog(packet_log, "RECV", packet->ip_header, packet->segment.header(), packet->segment.payload().size(), packet->segment.mss());
 
     // A RST for a connection that exists aborts it at once: while still waiting
     // for a SYN there is no connection yet, and the RST is left to the caller

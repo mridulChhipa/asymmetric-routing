@@ -396,7 +396,7 @@ int main(int argc, char *argv[])
   (void)request;
 
   // One source port for this connection, chosen just before the handshake.
-  TCPConnection connection;
+  TCPConnection connection{TCPConnection::advertised_window, options->logfile};
   std::random_device entropy;
   const std::uint16_t source_port = std::uniform_int_distribution<std::uint16_t>{61000, 65535}(entropy);
   if (!connection.openConnection(*address, url->port, source_port))
