@@ -283,6 +283,8 @@ void TCPConnection::awaitConnection(std::uint16_t local_port)
     // We answer from the address the SYN was sent to
     setEndpoints(request->ip_header.destination(), local_port, request->ip_header.source(), request->segment.header().sourcePort());
     receive_next = request->segment.header().sequenceNumber() + 1;
+    // Payload on the SYN is the start of the stream. An empty SYN is not parked.
+    parkForReader(std::move(*request));
 
     try
     {
@@ -328,6 +330,9 @@ try
 
   // The FIN occupies the sequence number after every data byte.
   awaitAcknowledgments();
+  // Peer bytes that arrived while we were sending: deliver what is contiguous
+  // and acknowledge it before our own FIN takes a sequence number.
+  acknowledgeParkedFin();
 
   // Our FIN takes one sequence number
   const auto fin_seq = send_next++;
@@ -342,15 +347,11 @@ try
     const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
     while (!(fin_acked && peer_closed))
     {
-      acknowledgeParkedFin();
-      if (fin_acked && peer_closed)
-        break;
-
-      // Parked payload stays where it is. Only a new segment can finish the FIN.
       const auto reply = receiveFromNetwork(resend_at);
       if (!reply)
         break;
 
+      acceptPeerSegment(*reply);
       const auto &tcp_header = reply->segment.header();
       if ((tcp_header.flags() & TCPHeader::ack) != 0 && tcp_header.acknowledgmentNumber() == send_next)
         fin_acked = true;
@@ -378,9 +379,18 @@ void TCPConnection::acknowledgeFin(const ReceivedPacket &packet)
   if ((tcp_header.flags() & TCPHeader::fin) == 0)
     return;
 
-  // The FIN takes the sequence number after the segment's data
-  receive_next = tcp_header.sequenceNumber() + static_cast<std::uint32_t>(packet.segment.payload().size()) + 1;
+  // The FIN is the sequence number after the segment's data, and only when
+  // that is the next byte we still expect. An earlier FIN would skip a hole.
+  auto fin_seq = tcp_header.sequenceNumber() + static_cast<std::uint32_t>(packet.segment.payload().size());
+  if ((tcp_header.flags() & TCPHeader::syn) != 0)
+    fin_seq += 1;
+  if (fin_seq != receive_next)
+    return;
+
+  receive_next += 1;
   peer_closed = true;
+  if (!fin_at)
+    fin_at = fin_seq;
   sendPacket(send_next, receive_next, TCPHeader::ack);
 }
 
@@ -394,6 +404,7 @@ void TCPConnection::forgetEndpoints() noexcept
   send_off = 0;
   pending_for_reader.clear();
   peer_window = 0;
+  clearReceive();
 }
 
 void TCPConnection::sendPacket(std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::span<const std::byte> payload)
@@ -452,11 +463,13 @@ void TCPConnection::setEndpoints(std::uint32_t local_ip, std::uint16_t local_por
   peer_closed = false;
   send_next = 0;
   send_base = 0;
+  receive_next = 0;
   send_buffer.clear();
   send_off = 0;
   pending_for_reader.clear();
   peer_window = 0;
   congestion_window = default_congestion_window;
+  clearReceive();
 }
 
 bool TCPConnection::belongs(const ReceivedPacket &packet) const noexcept
@@ -638,11 +651,9 @@ void TCPConnection::noteReceived(ReceivedPacket packet)
   acceptAcknowledgment(packet);
 
   // Our handshake ACK was lost, so the peer is still answering the SYN.
+  // Payload on that segment is still parked for read().
   if ((packet.segment.header().flags() & TCPHeader::syn) != 0)
-  {
     sendPacket(send_next, receive_next, TCPHeader::ack);
-    return;
-  }
 
   parkForReader(std::move(packet));
 }
@@ -658,17 +669,13 @@ void TCPConnection::parkForReader(ReceivedPacket packet)
 
 void TCPConnection::acknowledgeParkedFin()
 {
-  if (peer_closed)
+  if (pending_for_reader.empty())
     return;
 
-  for (const auto &packet : pending_for_reader)
-  {
-    if ((packet.segment.header().flags() & TCPHeader::fin) == 0)
-      continue;
-
-    acknowledgeFin(packet);
-    return;
-  }
+  auto parked = std::move(pending_for_reader);
+  pending_for_reader.clear();
+  for (const auto &packet : parked)
+    acceptPeerSegment(packet);
 }
 
 void TCPConnection::awaitAcknowledgments()
@@ -707,4 +714,199 @@ void TCPConnection::awaitAcknowledgments()
 
   send_buffer.clear();
   send_off = 0;
+}
+
+void TCPConnection::clearReceive() noexcept
+{
+  receive_buffer.clear();
+  in_order.clear();
+  fin_at.reset();
+}
+
+std::vector<std::byte> TCPConnection::read(std::chrono::steady_clock::time_point deadline)
+{
+  if (!local_ip || !local_port || !remote_ip || !remote_port)
+    throw std::logic_error{"read: endpoints are not set"};
+
+  while (in_order.empty() && !peer_closed)
+  {
+    auto packet = receive(deadline);
+    if (!packet)
+      break;
+    acceptPeerSegment(*packet);
+  }
+
+  // Segments already queued behind the one that unblocked us. receive() returns
+  // those without waiting, so a full run of contiguous bytes comes out together
+  // and every one of them is acknowledged, including a duplicate behind the FIN.
+  while (!pending_for_reader.empty())
+  {
+    auto packet = receive(deadline);
+    if (!packet)
+      break;
+    acceptPeerSegment(*packet);
+  }
+
+  std::vector<std::byte> out;
+  out.swap(in_order);
+  return out;
+}
+
+std::vector<std::byte> TCPConnection::read()
+{
+  return read(std::chrono::steady_clock::time_point::max());
+}
+
+void TCPConnection::acceptPeerSegment(const ReceivedPacket &packet)
+{
+  acceptAcknowledgment(packet);
+
+  const auto flags = packet.segment.header().flags();
+  const auto payload = packet.segment.payload();
+  const bool fin = (flags & TCPHeader::fin) != 0;
+
+  // A repeated SYN with no new bytes still needs the handshake ACK.
+  if ((flags & TCPHeader::syn) != 0 && payload.empty() && !fin)
+  {
+    sendPacket(send_next, receive_next, TCPHeader::ack);
+    return;
+  }
+
+  if (payload.empty() && !fin)
+    return;
+
+  // SYN occupies the sequence number before the first payload byte.
+  auto data_seq = packet.segment.header().sequenceNumber();
+  if ((flags & TCPHeader::syn) != 0)
+    data_seq += 1;
+
+  if (fin && !peer_closed)
+  {
+    const auto at = data_seq + static_cast<std::uint32_t>(payload.size());
+    if (!fin_at && static_cast<std::int32_t>(at - receive_next) >= 0)
+      fin_at = at;
+  }
+
+  keepPayload(data_seq, payload);
+  deliverInOrder();
+  sendPacket(send_next, receive_next, TCPHeader::ack);
+}
+
+void TCPConnection::keepPayload(std::uint32_t seq, std::span<const std::byte> data)
+{
+  if (data.empty())
+    return;
+
+  // Drop the prefix we have already delivered.
+  if (static_cast<std::int32_t>(seq - receive_next) < 0)
+  {
+    const auto skip = receive_next - seq;
+    if (static_cast<std::size_t>(skip) >= data.size())
+      return;
+    seq += skip;
+    data = data.subspan(static_cast<std::size_t>(skip));
+  }
+
+  const auto off = seq - receive_next;
+  if (off >= receive_window)
+    return;
+
+  const auto room = static_cast<std::size_t>(receive_window - off);
+  if (data.size() > room)
+    data = data.first(room);
+  if (data.empty())
+    return;
+
+  auto start = seq - receive_next;
+  auto finish = start + static_cast<std::uint32_t>(data.size());
+
+  for (auto it = receive_buffer.begin(); it != receive_buffer.end();)
+  {
+    const auto their_start = it->first - receive_next;
+    const auto their_finish = their_start + static_cast<std::uint32_t>(it->second.size());
+
+    if (finish <= their_start || their_finish <= start)
+    {
+      ++it;
+      continue;
+    }
+    // This range is already stored.
+    if (their_start <= start && finish <= their_finish)
+      return;
+    if (start <= their_start && their_finish <= finish)
+    {
+      it = receive_buffer.erase(it);
+      continue;
+    }
+    if (their_start < start)
+    {
+      const auto skip = static_cast<std::size_t>(their_finish - start);
+      seq += static_cast<std::uint32_t>(skip);
+      data = data.subspan(skip);
+      start = their_finish;
+      finish = start + static_cast<std::uint32_t>(data.size());
+    }
+    else
+    {
+      data = data.first(static_cast<std::size_t>(their_start - start));
+      finish = their_start;
+    }
+    if (data.empty())
+      return;
+    ++it;
+  }
+
+  receive_buffer[seq] = std::vector<std::byte>(data.begin(), data.end());
+}
+
+void TCPConnection::deliverInOrder()
+{
+  for (auto scan = receive_buffer.begin(); scan != receive_buffer.end();)
+  {
+    const auto finish = scan->first + static_cast<std::uint32_t>(scan->second.size());
+    if (static_cast<std::int32_t>(finish - receive_next) <= 0)
+      scan = receive_buffer.erase(scan);
+    else
+      ++scan;
+  }
+
+  while (true)
+  {
+    auto it = receive_buffer.find(receive_next);
+    if (it == receive_buffer.end())
+    {
+      // A stored segment can start before receive_next and still extend past it.
+      auto cover = receive_buffer.end();
+      for (auto scan = receive_buffer.begin(); scan != receive_buffer.end(); ++scan)
+      {
+        const auto start = scan->first;
+        const auto finish = start + static_cast<std::uint32_t>(scan->second.size());
+        if (static_cast<std::int32_t>(start - receive_next) < 0 && static_cast<std::int32_t>(finish - receive_next) > 0)
+        {
+          cover = scan;
+          break;
+        }
+      }
+      if (cover == receive_buffer.end())
+        break;
+
+      const auto skip = static_cast<std::size_t>(receive_next - cover->first);
+      std::vector<std::byte> tail(cover->second.begin() + static_cast<std::ptrdiff_t>(skip), cover->second.end());
+      receive_buffer.erase(cover);
+      if (tail.empty())
+        continue;
+      receive_buffer.emplace(receive_next, std::move(tail));
+      continue;
+    }
+
+    in_order.insert(in_order.end(), it->second.begin(), it->second.end());
+    receive_next += static_cast<std::uint32_t>(it->second.size());
+    receive_buffer.erase(it);
+  }
+
+  if (fin_at && *fin_at == receive_next && !peer_closed)
+  {
+    receive_next += 1;
+    peer_closed = true;
+  }
 }

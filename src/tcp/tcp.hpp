@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -160,7 +161,7 @@ class TCPConnection
   // IPv4 identification of the next packet sent: never zero
   std::uint16_t next_id;
 
-  // The window advertised in every segment we send
+  // Advertised in every segment sent. T11 fixes this at 65535.
   std::uint16_t receive_window;
 
   // Set by the handshake. send_next is the next new byte we send. send_base is
@@ -188,10 +189,16 @@ class TCPConnection
   std::size_t congestion_window = default_congestion_window;
 
   // Payload and FIN segments that arrived while we were sending. receive()
-  // returns them first, unchanged. T11 delivers those bytes once, in order,
-  // keeps the ones that arrive early, and sends a cumulative ACK. None of that
-  // is done here: the bytes are only held so they are not discarded.
+  // returns them first, and read() is what turns them into in-order bytes.
   std::vector<ReceivedPacket> pending_for_reader;
+
+  // Early segments, keyed by the sequence number of the first byte kept.
+  // Only data inside the advertised window is stored.
+  std::map<std::uint32_t, std::vector<std::byte>> receive_buffer;
+  // Contiguous bytes ready for read(), starting at the previous receive_next.
+  std::vector<std::byte> in_order;
+  // Sequence number of the peer's FIN, once a segment has carried one.
+  std::optional<std::uint32_t> fin_at;
 
   // The connection is over: nothing more is sent or accepted.
   void forgetEndpoints() noexcept;
@@ -216,17 +223,28 @@ class TCPConnection
   void noteReceived(ReceivedPacket packet);
   // Parks a segment that carries payload or FIN.
   void parkForReader(ReceivedPacket packet);
-  // If a parked segment has FIN, acknowledge it once. The segment stays parked.
+  // Feeds parked segments through the receive buffer and drops them from the park.
   void acknowledgeParkedFin();
   // Retransmits until every buffered byte has been acknowledged.
   void awaitAcknowledgments();
+
+  // Places payload and FIN from one accepted segment, then acknowledges it.
+  void acceptPeerSegment(const ReceivedPacket &packet);
+  // Keeps the bytes of `data` that fall inside the receive window.
+  void keepPayload(std::uint32_t seq, std::span<const std::byte> data);
+  // Appends every contiguous buffered byte to in_order and consumes an in-order FIN.
+  void deliverInOrder();
+  void clearReceive() noexcept;
 
   // receive(), but it does not hand out segments already parked for the reader.
   [[nodiscard]] std::optional<ReceivedPacket> receiveFromNetwork(std::chrono::steady_clock::time_point deadline);
 
 public:
-  // `receive_window` is the window advertised in every segment sent.
-  explicit TCPConnection(std::uint16_t receive_window);
+  // Advertised in every segment. T11 requires this fixed value.
+  static constexpr std::uint16_t advertised_window = 65535;
+
+  // `receive_window` is advertised in every segment. Pass advertised_window.
+  explicit TCPConnection(std::uint16_t receive_window = advertised_window);
   ~TCPConnection();
 
   TCPConnection(const TCPConnection &) = delete;
@@ -243,8 +261,9 @@ public:
 
   // Closes the connection: finishes any data still unacknowledged, sends our
   // FIN, resending it until it is acknowledged, and acknowledges the peer's FIN.
-  // Gives up on the FIN exchange within 2s. Segments still parked for the
-  // reader are discarded, so T11 must take them before this is called.
+  // Gives up on the FIN exchange within 2s. Call read() before this to obtain
+  // the peer's bytes; anything still unread is acknowledged if it is in order,
+  // then discarded.
   void closeConnection();
 
   // Sends `data` and waits until the peer has acknowledged all of it.
@@ -252,6 +271,16 @@ public:
   // advertised window. Lost data is retransmitted. ConnectionTimeout is thrown
   // if the peer acknowledges nothing new for 10s.
   void write(std::span<const std::byte> data);
+
+  // In-order payload, each byte once. Waits until some is available, the peer
+  // finishes, or `deadline` passes. Empty and peerClosed() means the peer's
+  // stream is finished. Empty otherwise means the deadline passed.
+  [[nodiscard]] std::vector<std::byte> read(std::chrono::steady_clock::time_point deadline);
+  // Same, waiting as long as it takes.
+  [[nodiscard]] std::vector<std::byte> read();
+
+  // True once the peer's FIN is the next byte and has been acknowledged.
+  [[nodiscard]] bool peerClosed() const noexcept { return peer_closed; }
 
   // Sends one segment to the peer set by setEndpoints, IPv4 header included.
   // `seq` and `ack` are in host order; `flags` are TCPHeader flag bits.
