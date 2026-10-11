@@ -5,6 +5,8 @@
 #include <optional>
 #include <span>
 
+#include <arpa/inet.h>
+
 struct version_and_ihl
 {
   // Low nibble first: GCC on little-endian fills bitfields from the low bits
@@ -47,18 +49,18 @@ public:
   [[nodiscard]] static std::optional<IPv4Header> parse(std::span<const std::byte> packet) noexcept;
 
   // The header as it goes on the wire.
-  [[nodiscard]] std::span<const std::byte, size> bytes() const noexcept;
+  [[nodiscard]] std::span<const std::byte, size> bytes() const noexcept { return std::as_bytes(std::span<const IPv4Header, 1>{this, 1}); }
 
   // Header length in bytes, including any options: the payload starts here.
-  [[nodiscard]] std::size_t headerLength() const noexcept;
+  [[nodiscard]] std::size_t headerLength() const noexcept { return v_and_ihl.ihl * 4u; }
   // Header plus payload, in bytes.
-  [[nodiscard]] std::uint16_t totalLength() const noexcept;
-  [[nodiscard]] std::uint16_t id() const noexcept;
-  [[nodiscard]] std::uint8_t timeToLive() const noexcept;
-  [[nodiscard]] std::uint8_t protocol() const noexcept;
+  [[nodiscard]] std::uint16_t totalLength() const noexcept { return ntohs(datagram_len); }
+  [[nodiscard]] std::uint16_t id() const noexcept { return ntohs(identification); }
+  [[nodiscard]] std::uint8_t timeToLive() const noexcept { return ttl; }
+  [[nodiscard]] std::uint8_t protocol() const noexcept { return upper_protocol; }
   // Addresses, in network byte order.
-  [[nodiscard]] std::uint32_t source() const noexcept;
-  [[nodiscard]] std::uint32_t destination() const noexcept;
+  [[nodiscard]] std::uint32_t source() const noexcept { return src_ip; }
+  [[nodiscard]] std::uint32_t destination() const noexcept { return dst_ip; }
 
   // RFC 1071 Internet checksum over `data`, read as big-endian 16-bit words.
   // The result is in host order: write it to the wire big-endian.

@@ -1,30 +1,38 @@
 #include "tcp.hpp"
 
-#include "ipv4_header.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <random>
+#include <stdexcept>
 #include <system_error>
 
-#include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 namespace
 {
-  // Fixed advertised receive window
-  constexpr std::uint16_t default_window = 65535;
-
   // The largest IPv4 packet: its total length field is 16 bits
   constexpr std::size_t max_packet_size = 65535;
+
+  // The longest single poll, in milliseconds: its timeout is an int
+  constexpr std::int64_t max_poll_wait = 60'000;
+
+  // How long a handshake keeps trying, and how often a SYN, SYN-ACK or FIN is resent
+  constexpr std::chrono::seconds handshake_timeout{6};
+  constexpr std::chrono::milliseconds retransmit_interval{500};
+  // A teardown must give up within 2s: this leaves a margin
+  constexpr std::chrono::milliseconds teardown_timeout{1800};
 
   constexpr std::uint8_t option_end = 0;
   constexpr std::uint8_t option_nop = 1;
   constexpr std::uint8_t option_mss = 2;
   constexpr std::size_t mss_option_len = 4;
+  // The MSS assumed for a peer that sent no usable MSS option (RFC 9293)
+  constexpr std::uint16_t default_peer_mss = 536;
 
   // What the TCP checksum covers in front of the segment itself
   struct PseudoHeader
@@ -42,12 +50,45 @@ namespace
   {
     const PseudoHeader pseudo{src_ip, dst_ip, 0, IPPROTO_TCP, htons(static_cast<std::uint16_t>(segment.size()))};
 
-    std::vector<std::byte> covered(sizeof(pseudo) + segment.size());
+    std::vector<std::byte> covered(sizeof(pseudo));
     std::memcpy(covered.data(), &pseudo, sizeof(pseudo));
-    if (!segment.empty())
-      std::memcpy(covered.data() + sizeof(pseudo), segment.data(), segment.size());
+    covered.insert(covered.end(), segment.begin(), segment.end());
 
     return IPv4Header::checksum(covered);
+  }
+
+  // Drawn from the system's entropy source, so it differs on every run
+  std::uint32_t randomSequenceNumber()
+  {
+    std::random_device entropy;
+    return std::uniform_int_distribution<std::uint32_t>{}(entropy);
+  }
+
+  // The address the kernel would send from to reach `remote_ip`, both in network
+  // byte order. Connecting a UDP socket sends nothing: it only picks the route.
+  std::uint32_t localAddressFor(std::uint32_t remote_ip)
+  {
+    const int route_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (route_fd < 0)
+      throw std::system_error{errno, std::generic_category(), "socket"};
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = remote_ip;
+    // Any port will do
+    address.sin_port = htons(1);
+
+    socklen_t address_len = sizeof(address);
+    if (connect(route_fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) < 0 ||
+        getsockname(route_fd, reinterpret_cast<sockaddr *>(&address), &address_len) < 0)
+    {
+      const int error = errno;
+      close(route_fd);
+      throw std::system_error{error, std::generic_category(), "no route to the peer"};
+    }
+
+    close(route_fd);
+    return address.sin_addr.s_addr;
   }
 
   // Finds the MSS among the options and skips every other one.
@@ -84,13 +125,13 @@ namespace
   }
 }
 
-TCPHeader::TCPHeader(std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::size_t options_len) noexcept
+TCPHeader::TCPHeader(std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::uint16_t window, std::size_t options_len) noexcept
     : src_port{htons(src_port)},
       dst_port{htons(dst_port)},
       seq_num{htonl(seq)},
       ack_num{htonl(ack)},
       len_and_flags{},
-      recv_window{htons(default_window)},
+      recv_window{htons(window)},
       checksum_field{0},
       urgent_ptr{0}
 {
@@ -118,55 +159,8 @@ std::optional<TCPHeader> TCPHeader::parse(std::span<const std::byte> segment) no
   return header;
 }
 
-std::span<const std::byte, TCPHeader::size> TCPHeader::bytes() const noexcept
-{
-  return std::as_bytes(std::span<const TCPHeader, 1>{this, 1});
-}
-
-std::uint16_t TCPHeader::sourcePort() const noexcept
-{
-  return ntohs(src_port);
-}
-
-std::uint16_t TCPHeader::destinationPort() const noexcept
-{
-  return ntohs(dst_port);
-}
-
-std::uint32_t TCPHeader::sequenceNumber() const noexcept
-{
-  return ntohl(seq_num);
-}
-
-std::uint32_t TCPHeader::acknowledgmentNumber() const noexcept
-{
-  return ntohl(ack_num);
-}
-
-std::size_t TCPHeader::headerLength() const noexcept
-{
-  return len_and_flags.header_len * 4u;
-}
-
-std::uint8_t TCPHeader::flags() const noexcept
-{
-  return std::to_integer<std::uint8_t>(bytes()[13]);
-}
-
-std::uint16_t TCPHeader::window() const noexcept
-{
-  return ntohs(recv_window);
-}
-
-TCPSegment::TCPSegment(const TCPHeader &tcp_header, std::optional<std::uint16_t> mss_option, std::vector<std::byte> wire) noexcept
-    : tcp_header{tcp_header},
-      mss_option{mss_option},
-      wire{std::move(wire)}
-{
-}
-
-TCPSegment::TCPSegment(std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::span<const std::byte> payload)
-    : tcp_header{src_port, dst_port, seq, ack, flags, (flags & TCPHeader::syn) != 0 ? mss_option_len : 0}
+TCPSegment::TCPSegment(std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::uint16_t window, std::span<const std::byte> payload)
+    : tcp_header{src_port, dst_port, seq, ack, flags, window, (flags & TCPHeader::syn) != 0 ? mss_option_len : 0}
 {
   if ((flags & TCPHeader::syn) != 0)
     mss_option = max_segment_size;
@@ -188,14 +182,6 @@ TCPSegment::TCPSegment(std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t
   std::memcpy(wire.data(), &tcp_header, TCPHeader::size);
 }
 
-std::size_t TCPSegment::maxPayload(std::optional<std::uint16_t> peer_mss) noexcept
-{
-  // An MSS of zero would never let any data through
-  const std::uint16_t usable = peer_mss && *peer_mss != 0 ? *peer_mss : default_peer_mss;
-
-  return std::min(max_segment_size, usable);
-}
-
 std::optional<TCPSegment> TCPSegment::parse(std::uint32_t src_ip, std::uint32_t dst_ip, std::span<const std::byte> segment)
 {
   const auto header = TCPHeader::parse(segment);
@@ -211,44 +197,11 @@ std::optional<TCPSegment> TCPSegment::parse(std::uint32_t src_ip, std::uint32_t 
   return TCPSegment{*header, parseMss(options), {segment.begin(), segment.end()}};
 }
 
-const TCPHeader &TCPSegment::header() const noexcept
-{
-  return tcp_header;
-}
-
-std::optional<std::uint16_t> TCPSegment::mss() const noexcept
-{
-  return mss_option;
-}
-
-std::span<const std::byte> TCPSegment::payload() const noexcept
-{
-  return std::span{wire}.subspan(tcp_header.headerLength());
-}
-
-std::span<const std::byte> TCPSegment::bytes() const noexcept
-{
-  return wire;
-}
-
-bool Endpoints::matches(const ReceivedPacket &packet) const noexcept
-{
-  const auto &tcp_header = packet.segment.header();
-
-  if (tcp_header.destinationPort() != local_port)
-    return false;
-  if (local_ip && packet.ip_header.destination() != *local_ip)
-    return false;
-  if (remote_ip && packet.ip_header.source() != *remote_ip)
-    return false;
-  if (remote_port && tcp_header.sourcePort() != *remote_port)
-    return false;
-
-  return true;
-}
-
-TCPConnection::TCPConnection()
-    : socket_fd{socket(AF_INET, SOCK_RAW, IPPROTO_TCP)}
+TCPConnection::TCPConnection(std::uint16_t receive_window)
+    : socket_fd{socket(AF_INET, SOCK_RAW, IPPROTO_TCP)},
+      initial_seq{randomSequenceNumber()},
+      next_id{1},
+      receive_window{receive_window}
 {
   if (socket_fd < 0)
     throw std::system_error{errno, std::generic_category(), "socket"};
@@ -268,11 +221,166 @@ TCPConnection::~TCPConnection()
   close(socket_fd);
 }
 
-void TCPConnection::sendPacket(const std::string &srcIP, const std::string &dstIP, uint16_t srcPort, uint16_t dstPort, const std::string &payload)
+bool TCPConnection::openConnection(std::uint32_t remote_ip, std::uint16_t remote_port, std::uint16_t local_port)
+try
 {
-  // Implementation for sending a TCP packet using raw sockets
-  // This function would typically construct the TCP packet with the provided parameters
-  // and send it over the network using raw sockets.
+  setEndpoints(localAddressFor(remote_ip), local_port, remote_ip, remote_port);
+  peer_mss.reset();
+
+  const auto give_up = std::chrono::steady_clock::now() + handshake_timeout;
+  while (std::chrono::steady_clock::now() < give_up)
+  {
+    sendPacket(initial_seq, 0, TCPHeader::syn);
+
+    // Segments that are not the answer must not put off the next SYN
+    const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
+    while (const auto reply = receive(resend_at))
+    {
+      const auto &tcp_header = reply->segment.header();
+
+      // Only a SYN-ACK that acknowledges our SYN answers it
+      if ((tcp_header.flags() & (TCPHeader::syn | TCPHeader::ack)) != (TCPHeader::syn | TCPHeader::ack) || tcp_header.acknowledgmentNumber() != initial_seq + 1)
+        continue;
+
+      send_next = initial_seq + 1;
+      receive_next = tcp_header.sequenceNumber() + 1;
+      sendPacket(send_next, receive_next, TCPHeader::ack);
+      return true;
+    }
+  }
+
+  return false;
+}
+catch (const ConnectionReset &)
+{
+  // The peer refuses the connection
+  return false;
+}
+
+void TCPConnection::awaitConnection(std::uint16_t local_port)
+{
+  while (true)
+  {
+    setLocalPort(local_port);
+    peer_mss.reset();
+
+    // Anything but a SYN that opens a connection is ignored
+    auto request = receive(std::chrono::steady_clock::time_point::max());
+    if (!request || (request->segment.header().flags() & (TCPHeader::syn | TCPHeader::ack | TCPHeader::rst)) != TCPHeader::syn)
+      continue;
+
+    // We answer from the address the SYN was sent to
+    setEndpoints(request->ip_header.destination(), local_port, request->ip_header.source(), request->segment.header().sourcePort());
+    receive_next = request->segment.header().sequenceNumber() + 1;
+
+    try
+    {
+      const auto give_up = std::chrono::steady_clock::now() + handshake_timeout;
+      while (std::chrono::steady_clock::now() < give_up)
+      {
+        sendPacket(initial_seq, receive_next, TCPHeader::syn | TCPHeader::ack);
+
+        const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
+        while (const auto reply = receive(resend_at))
+        {
+          const auto &tcp_header = reply->segment.header();
+
+          // The peer sent its SYN again, so our SYN-ACK was lost: resend it now
+          if ((tcp_header.flags() & TCPHeader::syn) != 0)
+            break;
+
+          if ((tcp_header.flags() & TCPHeader::ack) != 0 && tcp_header.acknowledgmentNumber() == initial_seq + 1)
+          {
+            send_next = initial_seq + 1;
+            return;
+          }
+        }
+      }
+    }
+    catch (const ConnectionReset &)
+    {
+      // The peer gave up: wait for another one
+    }
+  }
+}
+
+void TCPConnection::closeConnection()
+try
+{
+  // Our FIN takes one sequence number
+  const auto fin_seq = send_next++;
+  bool fin_acked = false;
+
+  const auto give_up = std::chrono::steady_clock::now() + teardown_timeout;
+  while (!(fin_acked && peer_closed) && std::chrono::steady_clock::now() < give_up)
+  {
+    if (!fin_acked)
+      sendPacket(fin_seq, receive_next, TCPHeader::fin | TCPHeader::ack);
+
+    const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
+    while (!(fin_acked && peer_closed))
+    {
+      const auto reply = receive(resend_at);
+      if (!reply)
+        break;
+
+      const auto &tcp_header = reply->segment.header();
+      if ((tcp_header.flags() & TCPHeader::ack) != 0 && tcp_header.acknowledgmentNumber() == send_next)
+        fin_acked = true;
+      acknowledgeFin(*reply);
+    }
+  }
+
+  forgetEndpoints();
+}
+catch (const ConnectionReset &)
+{
+  // The peer aborted instead: the connection is over all the same
+}
+
+void TCPConnection::acknowledgeFin(const ReceivedPacket &packet)
+{
+  const auto &tcp_header = packet.segment.header();
+  if ((tcp_header.flags() & TCPHeader::fin) == 0)
+    return;
+
+  // The FIN takes the sequence number after the segment's data
+  receive_next = tcp_header.sequenceNumber() + static_cast<std::uint32_t>(packet.segment.payload().size()) + 1;
+  peer_closed = true;
+  sendPacket(send_next, receive_next, TCPHeader::ack);
+}
+
+void TCPConnection::forgetEndpoints() noexcept
+{
+  local_port.reset();
+  local_ip.reset();
+  remote_ip.reset();
+  remote_port.reset();
+}
+
+void TCPConnection::sendPacket(std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::span<const std::byte> payload)
+{
+  if (!local_ip || !local_port || !remote_ip || !remote_port)
+    throw std::logic_error{"sendPacket: endpoints are not set"};
+
+  const TCPSegment segment{*local_ip, *remote_ip, *local_port, *remote_port, seq, ack, flags, receive_window, payload};
+  const IPv4Header ip_header{*local_ip, *remote_ip, next_id, static_cast<std::uint16_t>(segment.bytes().size())};
+
+  // Zero is skipped when the counter wraps around
+  if (++next_id == 0)
+    next_id = 1;
+
+  std::vector<std::byte> packet(ip_header.bytes().begin(), ip_header.bytes().end());
+  packet.insert(packet.end(), segment.bytes().begin(), segment.bytes().end());
+
+  // A raw socket has no ports: the kernel only routes on the address
+  sockaddr_in destination{};
+  destination.sin_family = AF_INET;
+  destination.sin_addr.s_addr = *remote_ip;
+
+  // A full send queue or an interruption counts as a lost packet: retransmission recovers
+  if (sendto(socket_fd, packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr *>(&destination), sizeof(destination)) < 0 && errno != ENOBUFS && errno != EINTR)
+    throw std::system_error{errno, std::generic_category(), "sendto"};
 }
 
 std::optional<ReceivedPacket> TCPConnection::validate(std::span<const std::byte> packet)
@@ -292,38 +400,85 @@ std::optional<ReceivedPacket> TCPConnection::validate(std::span<const std::byte>
 
 void TCPConnection::setLocalPort(std::uint16_t local_port) noexcept
 {
-  endpoints = Endpoints{local_port, std::nullopt, std::nullopt, std::nullopt};
+  forgetEndpoints();
+  this->local_port = local_port;
 }
 
 void TCPConnection::setEndpoints(std::uint32_t local_ip, std::uint16_t local_port, std::uint32_t remote_ip, std::uint16_t remote_port) noexcept
 {
-  endpoints = Endpoints{local_port, local_ip, remote_ip, remote_port};
+  this->local_port = local_port;
+  this->local_ip = local_ip;
+  this->remote_ip = remote_ip;
+  this->remote_port = remote_port;
+  initial_seq = randomSequenceNumber();
+  peer_closed = false;
 }
 
-std::optional<ReceivedPacket> TCPConnection::receive()
+bool TCPConnection::belongs(const ReceivedPacket &packet) const noexcept
+{
+  const auto &tcp_header = packet.segment.header();
+
+  if (!local_port || tcp_header.destinationPort() != *local_port)
+    return false;
+  if (local_ip && packet.ip_header.destination() != *local_ip)
+    return false;
+  if (remote_ip && packet.ip_header.source() != *remote_ip)
+    return false;
+  if (remote_port && tcp_header.sourcePort() != *remote_port)
+    return false;
+
+  return true;
+}
+
+std::optional<ReceivedPacket> TCPConnection::receive(std::chrono::steady_clock::time_point deadline)
 {
   std::array<std::byte, max_packet_size> buffer;
 
-  const auto received = recv(socket_fd, buffer.data(), buffer.size(), 0);
-  if (received < 0)
+  while (true)
   {
-    if (errno == EINTR)
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= remaining.zero())
       return std::nullopt;
-    throw std::system_error{errno, std::generic_category(), "recv"};
+
+    // Rounded up, so that a wait shorter than 1ms does not spin
+    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+    pollfd readable{socket_fd, POLLIN, 0};
+    const int ready = poll(&readable, 1, static_cast<int>(std::min<std::int64_t>(wait, max_poll_wait)));
+    if (ready < 0 && errno != EINTR)
+      throw std::system_error{errno, std::generic_category(), "poll"};
+    if (ready <= 0)
+      continue;
+
+    const auto received = recv(socket_fd, buffer.data(), buffer.size(), 0);
+    if (received < 0 && errno != EINTR)
+      throw std::system_error{errno, std::generic_category(), "recv"};
+    if (received < 0)
+      continue;
+
+    auto packet = validate(std::span{buffer}.first(static_cast<std::size_t>(received)));
+    if (!packet || !belongs(*packet))
+      continue;
+
+    // A RST for a connection that exists aborts it at once: while still waiting
+    // for a SYN there is no connection yet, and the RST is left to the caller
+    if (remote_ip && (packet->segment.header().flags() & TCPHeader::rst) != 0)
+    {
+      forgetEndpoints();
+      throw ConnectionReset{};
+    }
+
+    // Only SYN and SYN-ACK segments carry the peer's MSS
+    if ((packet->segment.header().flags() & TCPHeader::syn) != 0)
+      peer_mss = packet->segment.mss();
+
+    return packet;
   }
-
-  auto packet = validate(std::span{buffer}.first(static_cast<std::size_t>(received)));
-  if (!packet || !endpoints || !endpoints->matches(*packet))
-    return std::nullopt;
-
-  // Only SYN and SYN-ACK segments carry the peer's MSS
-  if ((packet->segment.header().flags() & TCPHeader::syn) != 0)
-    peer_mss = packet->segment.mss();
-
-  return packet;
 }
 
 std::size_t TCPConnection::maxPayload() const noexcept
 {
-  return TCPSegment::maxPayload(peer_mss);
+  // An MSS of zero would never let any data through
+  const std::uint16_t usable = peer_mss && *peer_mss != 0 ? *peer_mss : default_peer_mss;
+
+  return std::min(TCPSegment::max_segment_size, usable);
 }

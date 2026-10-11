@@ -2,13 +2,15 @@
 
 #include "ipv4_header.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <string>
-#include <ranges>
+#include <stdexcept>
 #include <vector>
+
+#include <arpa/inet.h>
 
 struct header_len_and_flags
 {
@@ -62,8 +64,8 @@ public:
   static constexpr std::uint8_t urg = 0x20;
 
   // Builds a header followed by `options_len` bytes of options (a multiple of 4).
-  // Ports and numbers are in host order. The checksum is left zero.
-  TCPHeader(std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::size_t options_len = 0) noexcept;
+  // Ports, numbers and the window are in host order. The checksum is left zero.
+  TCPHeader(std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::uint16_t window, std::size_t options_len = 0) noexcept;
 
   // Parses the header at the start of a received segment. Returns nothing if the
   // segment is truncated or its header length is inconsistent. The checksum is
@@ -71,17 +73,17 @@ public:
   [[nodiscard]] static std::optional<TCPHeader> parse(std::span<const std::byte> segment) noexcept;
 
   // The header as it goes on the wire.
-  [[nodiscard]] std::span<const std::byte, size> bytes() const noexcept;
+  [[nodiscard]] std::span<const std::byte, size> bytes() const noexcept { return std::as_bytes(std::span<const TCPHeader, 1>{this, 1}); }
 
-  [[nodiscard]] std::uint16_t sourcePort() const noexcept;
-  [[nodiscard]] std::uint16_t destinationPort() const noexcept;
-  [[nodiscard]] std::uint32_t sequenceNumber() const noexcept;
-  [[nodiscard]] std::uint32_t acknowledgmentNumber() const noexcept;
+  [[nodiscard]] std::uint16_t sourcePort() const noexcept { return ntohs(src_port); }
+  [[nodiscard]] std::uint16_t destinationPort() const noexcept { return ntohs(dst_port); }
+  [[nodiscard]] std::uint32_t sequenceNumber() const noexcept { return ntohl(seq_num); }
+  [[nodiscard]] std::uint32_t acknowledgmentNumber() const noexcept { return ntohl(ack_num); }
   // Header length in bytes, including any options: the payload starts here.
-  [[nodiscard]] std::size_t headerLength() const noexcept;
+  [[nodiscard]] std::size_t headerLength() const noexcept { return len_and_flags.header_len * 4u; }
   // Byte 13 of the header: test it against the flag bits above.
-  [[nodiscard]] std::uint8_t flags() const noexcept;
-  [[nodiscard]] std::uint16_t window() const noexcept;
+  [[nodiscard]] std::uint8_t flags() const noexcept { return std::to_integer<std::uint8_t>(bytes()[13]); }
+  [[nodiscard]] std::uint16_t window() const noexcept { return ntohs(recv_window); }
 };
 
 static_assert(sizeof(TCPHeader) == TCPHeader::size, "TCPHeader must be 20 bytes");
@@ -94,34 +96,29 @@ class TCPSegment
   // Header, options and data, as on the wire
   std::vector<std::byte> wire;
 
-  TCPSegment(const TCPHeader &tcp_header, std::optional<std::uint16_t> mss_option, std::vector<std::byte> wire) noexcept;
+  TCPSegment(const TCPHeader &tcp_header, std::optional<std::uint16_t> mss_option, std::vector<std::byte> wire) noexcept
+      : tcp_header{tcp_header}, mss_option{mss_option}, wire{std::move(wire)} {}
 
 public:
   // The MSS sent on SYN and SYN-ACK segments.
   static constexpr std::uint16_t max_segment_size = 1460;
-  // The MSS assumed for a peer that sent no usable MSS option (RFC 9293).
-  static constexpr std::uint16_t default_peer_mss = 536;
-
-  // The most payload a data segment may carry: min(1460, peer's MSS).
-  // `peer_mss` is the mss() of the peer's SYN or SYN-ACK.
-  [[nodiscard]] static std::size_t maxPayload(std::optional<std::uint16_t> peer_mss) noexcept;
 
   // Builds a segment, checksum included. A segment with SYN set carries the MSS
   // option and no other segment carries any option.
   // `src_ip` and `dst_ip` are in network byte order (as in `in_addr::s_addr`).
-  TCPSegment(std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::span<const std::byte> payload = {});
+  TCPSegment(std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t src_port, std::uint16_t dst_port, std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::uint16_t window, std::span<const std::byte> payload = {});
 
   // Parses a received segment: the IPv4 payload, without the IPv4 header.
   // Returns nothing if it is truncated, malformed or has a bad checksum.
   [[nodiscard]] static std::optional<TCPSegment> parse(std::uint32_t src_ip, std::uint32_t dst_ip, std::span<const std::byte> segment);
 
-  [[nodiscard]] const TCPHeader &header() const noexcept;
+  [[nodiscard]] const TCPHeader &header() const noexcept { return tcp_header; }
   // The MSS option, if the segment carries one.
-  [[nodiscard]] std::optional<std::uint16_t> mss() const noexcept;
-  [[nodiscard]] std::span<const std::byte> payload() const noexcept;
+  [[nodiscard]] std::optional<std::uint16_t> mss() const noexcept { return mss_option; }
+  [[nodiscard]] std::span<const std::byte> payload() const noexcept { return std::span{wire}.subspan(tcp_header.headerLength()); }
 
   // The segment as it goes on the wire.
-  [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
+  [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return wire; }
 };
 
 // A received packet that passed both the IPv4 and the TCP checksum.
@@ -131,18 +128,10 @@ struct ReceivedPacket
   TCPSegment segment;
 };
 
-// The addresses and ports that identify a connection.
-// Addresses are in network byte order and ports in host order.
-struct Endpoints
+// Thrown by TCPConnection::receive when the peer resets the connection.
+struct ConnectionReset : std::runtime_error
 {
-  std::uint16_t local_port;
-  // Unset while waiting for a SYN: any local address and any peer then match
-  std::optional<std::uint32_t> local_ip;
-  std::optional<std::uint32_t> remote_ip;
-  std::optional<std::uint16_t> remote_port;
-
-  // Whether a received packet was sent by the remote end to the local end.
-  [[nodiscard]] bool matches(const ReceivedPacket &packet) const noexcept;
+  ConnectionReset() : std::runtime_error{"connection reset by peer"} {}
 };
 
 class TCPConnection
@@ -151,17 +140,64 @@ class TCPConnection
   int socket_fd;
   // From the MSS option of the peer's SYN or SYN-ACK
   std::optional<std::uint16_t> peer_mss;
-  // Unset until a port or the endpoints are set: no packet then belongs to us
-  std::optional<Endpoints> endpoints;
+
+  // The addresses and ports that identify the connection: addresses in network
+  // byte order, ports in host order. No packet belongs to us until the port is set.
+  std::optional<std::uint16_t> local_port;
+  // Unset while waiting for a SYN: any local address and any peer then match
+  std::optional<std::uint32_t> local_ip;
+  std::optional<std::uint32_t> remote_ip;
+  std::optional<std::uint16_t> remote_port;
+
+  // The sequence number of our SYN or SYN-ACK, chosen at random per connection
+  std::uint32_t initial_seq;
+  // IPv4 identification of the next packet sent: never zero
+  std::uint16_t next_id;
+
+  // The window advertised in every segment we send
+  std::uint16_t receive_window;
+
+  // Set by the handshake: the sequence number of the next byte we send, and
+  // of the next byte we expect from the peer
+  std::uint32_t send_next = 0;
+  std::uint32_t receive_next = 0;
+  // Whether the peer's FIN has arrived and been acknowledged
+  bool peer_closed = false;
+
+  // The connection is over: nothing more is sent or accepted.
+  void forgetEndpoints() noexcept;
+
+  // Acknowledges the peer's FIN, and everything before it, if `packet` carries
+  // it. While data is still wanted, call it only once that data has been taken.
+  void acknowledgeFin(const ReceivedPacket &packet);
+
+  // Whether a received packet was sent by the remote end to the local end.
+  [[nodiscard]] bool belongs(const ReceivedPacket &packet) const noexcept;
 
 public:
-  TCPConnection();
+  // `receive_window` is the window advertised in every segment sent.
+  explicit TCPConnection(std::uint16_t receive_window);
   ~TCPConnection();
 
   TCPConnection(const TCPConnection &) = delete;
   TCPConnection &operator=(const TCPConnection &) = delete;
 
-  void sendPacket(const std::string &srcIP, const std::string &dstIP, uint16_t srcPort, uint16_t dstPort, const std::string &payload);
+  // Client side of the three-way handshake, from `local_port` to
+  // `remote_ip`:`remote_port` (address in network byte order).
+  // Returns false if the peer resets the connection or does not answer in time.
+  [[nodiscard]] bool openConnection(std::uint32_t remote_ip, std::uint16_t remote_port, std::uint16_t local_port);
+
+  // Server side of the three-way handshake: waits, for as long as it takes,
+  // until a peer has completed a handshake with `local_port`.
+  void awaitConnection(std::uint16_t local_port);
+
+  // Closes the connection: sends our FIN, resending it until it is acknowledged,
+  // and acknowledges the peer's FIN. Gives up waiting for either within 2s.
+  void closeConnection();
+
+  // Sends one segment to the peer set by setEndpoints, IPv4 header included.
+  // `seq` and `ack` are in host order; `flags` are TCPHeader flag bits.
+  void sendPacket(std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::span<const std::byte> payload = {});
 
   // Checks a whole received packet, IPv4 header included. Returns nothing if it
   // is not TCP, is malformed, or fails the IPv4 or the TCP checksum.
@@ -173,12 +209,16 @@ public:
 
   // Accepts only packets from `remote_ip`:`remote_port` to `local_ip`:`local_port`.
   // Addresses are in network byte order (as in `in_addr::s_addr`).
+  // This starts a new connection, so it also picks a new initial sequence number.
   void setEndpoints(std::uint32_t local_ip, std::uint16_t local_port, std::uint32_t remote_ip, std::uint16_t remote_port) noexcept;
 
-  // Waits for one packet. Returns nothing if it was invalid or does not belong
-  // to this connection and so was dropped: call again for the next one.
-  [[nodiscard]] std::optional<ReceivedPacket> receive();
+  // Waits until `deadline` for a packet that belongs to this connection.
+  // Invalid packets and those of other connections are dropped along the way.
+  // Returns nothing only if the deadline passes first.
+  // A RST from the peer aborts the connection: the endpoints are forgotten, so
+  // nothing more is sent or accepted, and ConnectionReset is thrown.
+  [[nodiscard]] std::optional<ReceivedPacket> receive(std::chrono::steady_clock::time_point deadline);
 
-  // The most payload a data segment to the peer may carry.
+  // The most payload a data segment to the peer may carry: min(1460, peer's MSS).
   [[nodiscard]] std::size_t maxPayload() const noexcept;
 };

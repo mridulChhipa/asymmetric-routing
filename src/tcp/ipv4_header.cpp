@@ -2,7 +2,6 @@
 
 #include <cstring>
 
-#include <arpa/inet.h>
 #include <netinet/in.h>
 
 namespace
@@ -51,46 +50,6 @@ std::optional<IPv4Header> IPv4Header::parse(std::span<const std::byte> packet) n
     return std::nullopt;
 
   return header;
-}
-
-std::span<const std::byte, IPv4Header::size> IPv4Header::bytes() const noexcept
-{
-  return std::as_bytes(std::span<const IPv4Header, 1>{this, 1});
-}
-
-std::size_t IPv4Header::headerLength() const noexcept
-{
-  return v_and_ihl.ihl * 4u;
-}
-
-std::uint16_t IPv4Header::totalLength() const noexcept
-{
-  return ntohs(datagram_len);
-}
-
-std::uint16_t IPv4Header::id() const noexcept
-{
-  return ntohs(identification);
-}
-
-std::uint8_t IPv4Header::timeToLive() const noexcept
-{
-  return ttl;
-}
-
-std::uint8_t IPv4Header::protocol() const noexcept
-{
-  return upper_protocol;
-}
-
-std::uint32_t IPv4Header::source() const noexcept
-{
-  return src_ip;
-}
-
-std::uint32_t IPv4Header::destination() const noexcept
-{
-  return dst_ip;
 }
 
 std::uint16_t IPv4Header::checksum(std::span<const std::byte> data) noexcept
