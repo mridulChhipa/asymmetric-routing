@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <iostream>
+#include <fstream>
 
 // Arguments of `run-client URL [-o OUTFILE] [--log LOGFILE]`.
 struct ClientOptions
