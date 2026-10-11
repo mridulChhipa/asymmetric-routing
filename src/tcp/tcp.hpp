@@ -134,6 +134,12 @@ struct ConnectionReset : std::runtime_error
   ConnectionReset() : std::runtime_error{"connection reset by peer"} {}
 };
 
+// Thrown when sent data goes unacknowledged for 10 seconds.
+struct ConnectionTimeout : std::runtime_error
+{
+  ConnectionTimeout() : std::runtime_error{"no acknowledgment for 10 seconds"} {}
+};
+
 class TCPConnection
 {
   // Raw socket: we build the IPv4 header of everything sent on it
@@ -157,12 +163,35 @@ class TCPConnection
   // The window advertised in every segment we send
   std::uint16_t receive_window;
 
-  // Set by the handshake: the sequence number of the next byte we send, and
-  // of the next byte we expect from the peer
+  // Set by the handshake. send_next is the next new byte we send. send_base is
+  // the oldest byte still unacknowledged, and equals send_next when nothing is
+  // in flight. receive_next is the next byte we expect; T11 advances it as
+  // peer data is delivered.
   std::uint32_t send_next = 0;
+  std::uint32_t send_base = 0;
   std::uint32_t receive_next = 0;
   // Whether the peer's FIN has arrived and been acknowledged
   bool peer_closed = false;
+
+  // Latest window advertised by the peer. Updated for every segment we accept.
+  std::uint16_t peer_window = 0;
+  // Bytes passed to write() and not yet acknowledged. The byte at send_off has
+  // sequence number send_base; bytes before send_off are already acknowledged.
+  std::vector<std::byte> send_buffer;
+  std::size_t send_off = 0;
+  // When the oldest unacknowledged segment was last transmitted.
+  std::chrono::steady_clock::time_point time_sent{};
+  // When the peer last acknowledged something new.
+  std::chrono::steady_clock::time_point last_ack_time{};
+  // Bytes T14 is willing to have unacknowledged. T10 only reads this.
+  static constexpr std::size_t default_congestion_window = 65535;
+  std::size_t congestion_window = default_congestion_window;
+
+  // Payload and FIN segments that arrived while we were sending. receive()
+  // returns them first, unchanged. T11 delivers those bytes once, in order,
+  // keeps the ones that arrive early, and sends a cumulative ACK. None of that
+  // is done here: the bytes are only held so they are not discarded.
+  std::vector<ReceivedPacket> pending_for_reader;
 
   // The connection is over: nothing more is sent or accepted.
   void forgetEndpoints() noexcept;
@@ -173,6 +202,27 @@ class TCPConnection
 
   // Whether a received packet was sent by the remote end to the local end.
   [[nodiscard]] bool belongs(const ReceivedPacket &packet) const noexcept;
+
+  // Value T14 will drive. Until then it is default_congestion_window.
+  [[nodiscard]] std::size_t congestionWindow() const noexcept;
+
+  // Transmits buffered bytes that still fit in the send window.
+  void transmitNewData();
+  // Retransmits the oldest unacknowledged segment.
+  void retransmitOldest();
+  // Moves send_base forward for a cumulative ACK of bytes we sent.
+  void acceptAcknowledgment(const ReceivedPacket &packet);
+  // Accounts for an ACK. A repeated SYN is answered; payload is parked for T11.
+  void noteReceived(ReceivedPacket packet);
+  // Parks a segment that carries payload or FIN.
+  void parkForReader(ReceivedPacket packet);
+  // If a parked segment has FIN, acknowledge it once. The segment stays parked.
+  void acknowledgeParkedFin();
+  // Retransmits until every buffered byte has been acknowledged.
+  void awaitAcknowledgments();
+
+  // receive(), but it does not hand out segments already parked for the reader.
+  [[nodiscard]] std::optional<ReceivedPacket> receiveFromNetwork(std::chrono::steady_clock::time_point deadline);
 
 public:
   // `receive_window` is the window advertised in every segment sent.
@@ -191,9 +241,17 @@ public:
   // until a peer has completed a handshake with `local_port`.
   void awaitConnection(std::uint16_t local_port);
 
-  // Closes the connection: sends our FIN, resending it until it is acknowledged,
-  // and acknowledges the peer's FIN. Gives up waiting for either within 2s.
+  // Closes the connection: finishes any data still unacknowledged, sends our
+  // FIN, resending it until it is acknowledged, and acknowledges the peer's FIN.
+  // Gives up on the FIN exchange within 2s. Segments still parked for the
+  // reader are discarded, so T11 must take them before this is called.
   void closeConnection();
+
+  // Sends `data` and waits until the peer has acknowledged all of it.
+  // Unacknowledged bytes stay within both congestionWindow() and the peer's
+  // advertised window. Lost data is retransmitted. ConnectionTimeout is thrown
+  // if the peer acknowledges nothing new for 10s.
+  void write(std::span<const std::byte> data);
 
   // Sends one segment to the peer set by setEndpoints, IPv4 header included.
   // `seq` and `ack` are in host order; `flags` are TCPHeader flag bits.
@@ -217,6 +275,7 @@ public:
   // Returns nothing only if the deadline passes first.
   // A RST from the peer aborts the connection: the endpoints are forgotten, so
   // nothing more is sent or accepted, and ConnectionReset is thrown.
+  // A segment parked for T11 is returned before anything new is read.
   [[nodiscard]] std::optional<ReceivedPacket> receive(std::chrono::steady_clock::time_point deadline);
 
   // The most payload a data segment to the peer may carry: min(1460, peer's MSS).

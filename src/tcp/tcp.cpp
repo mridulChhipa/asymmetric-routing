@@ -7,6 +7,7 @@
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 #include <netinet/in.h>
 #include <poll.h>
@@ -21,11 +22,14 @@ namespace
   // The longest single poll, in milliseconds: its timeout is an int
   constexpr std::int64_t max_poll_wait = 60'000;
 
-  // How long a handshake keeps trying, and how often a SYN, SYN-ACK or FIN is resent
+  // How long a handshake keeps trying, and how often a SYN, SYN-ACK, FIN, or
+  // data segment is resent. Data must be resent within 1s.
   constexpr std::chrono::seconds handshake_timeout{6};
   constexpr std::chrono::milliseconds retransmit_interval{500};
   // A teardown must give up within 2s: this leaves a margin
   constexpr std::chrono::milliseconds teardown_timeout{1800};
+  // Give up the connection when sent data is not acknowledged for this long.
+  constexpr std::chrono::seconds acknowledgment_timeout{10};
 
   constexpr std::uint8_t option_end = 0;
   constexpr std::uint8_t option_nop = 1;
@@ -234,21 +238,28 @@ try
 
     // Segments that are not the answer must not put off the next SYN
     const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
-    while (const auto reply = receive(resend_at))
+    while (auto reply = receiveFromNetwork(resend_at))
     {
-      const auto &tcp_header = reply->segment.header();
+      const auto flags = reply->segment.header().flags();
+      const auto ack = reply->segment.header().acknowledgmentNumber();
+      const auto seq = reply->segment.header().sequenceNumber();
 
       // Only a SYN-ACK that acknowledges our SYN answers it
-      if ((tcp_header.flags() & (TCPHeader::syn | TCPHeader::ack)) != (TCPHeader::syn | TCPHeader::ack) || tcp_header.acknowledgmentNumber() != initial_seq + 1)
+      if ((flags & (TCPHeader::syn | TCPHeader::ack)) != (TCPHeader::syn | TCPHeader::ack) || ack != initial_seq + 1)
         continue;
 
       send_next = initial_seq + 1;
-      receive_next = tcp_header.sequenceNumber() + 1;
+      send_base = send_next;
+      receive_next = seq + 1;
+      last_ack_time = std::chrono::steady_clock::now();
+      // Anything already in this segment is left for the reader. T11 delivers it.
+      parkForReader(std::move(*reply));
       sendPacket(send_next, receive_next, TCPHeader::ack);
       return true;
     }
   }
 
+  forgetEndpoints();
   return false;
 }
 catch (const ConnectionReset &)
@@ -265,7 +276,7 @@ void TCPConnection::awaitConnection(std::uint16_t local_port)
     peer_mss.reset();
 
     // Anything but a SYN that opens a connection is ignored
-    auto request = receive(std::chrono::steady_clock::time_point::max());
+    auto request = receiveFromNetwork(std::chrono::steady_clock::time_point::max());
     if (!request || (request->segment.header().flags() & (TCPHeader::syn | TCPHeader::ack | TCPHeader::rst)) != TCPHeader::syn)
       continue;
 
@@ -281,17 +292,22 @@ void TCPConnection::awaitConnection(std::uint16_t local_port)
         sendPacket(initial_seq, receive_next, TCPHeader::syn | TCPHeader::ack);
 
         const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
-        while (const auto reply = receive(resend_at))
+        while (auto reply = receiveFromNetwork(resend_at))
         {
-          const auto &tcp_header = reply->segment.header();
+          const auto flags = reply->segment.header().flags();
+          const auto ack = reply->segment.header().acknowledgmentNumber();
 
           // The peer sent its SYN again, so our SYN-ACK was lost: resend it now
-          if ((tcp_header.flags() & TCPHeader::syn) != 0)
+          if ((flags & TCPHeader::syn) != 0)
             break;
 
-          if ((tcp_header.flags() & TCPHeader::ack) != 0 && tcp_header.acknowledgmentNumber() == initial_seq + 1)
+          if ((flags & TCPHeader::ack) != 0 && ack == initial_seq + 1)
           {
             send_next = initial_seq + 1;
+            send_base = send_next;
+            last_ack_time = std::chrono::steady_clock::now();
+            // A request carried on this ACK is left for the reader. T11 delivers it.
+            parkForReader(std::move(*reply));
             return;
           }
         }
@@ -307,6 +323,12 @@ void TCPConnection::awaitConnection(std::uint16_t local_port)
 void TCPConnection::closeConnection()
 try
 {
+  if (!local_ip || !local_port || !remote_ip || !remote_port)
+    return;
+
+  // The FIN occupies the sequence number after every data byte.
+  awaitAcknowledgments();
+
   // Our FIN takes one sequence number
   const auto fin_seq = send_next++;
   bool fin_acked = false;
@@ -320,7 +342,12 @@ try
     const auto resend_at = std::min(std::chrono::steady_clock::now() + retransmit_interval, give_up);
     while (!(fin_acked && peer_closed))
     {
-      const auto reply = receive(resend_at);
+      acknowledgeParkedFin();
+      if (fin_acked && peer_closed)
+        break;
+
+      // Parked payload stays where it is. Only a new segment can finish the FIN.
+      const auto reply = receiveFromNetwork(resend_at);
       if (!reply)
         break;
 
@@ -337,9 +364,16 @@ catch (const ConnectionReset &)
 {
   // The peer aborted instead: the connection is over all the same
 }
+catch (const ConnectionTimeout &)
+{
+  // The data was never acknowledged: the endpoints are already forgotten
+}
 
 void TCPConnection::acknowledgeFin(const ReceivedPacket &packet)
 {
+  if (peer_closed)
+    return;
+
   const auto &tcp_header = packet.segment.header();
   if ((tcp_header.flags() & TCPHeader::fin) == 0)
     return;
@@ -356,6 +390,10 @@ void TCPConnection::forgetEndpoints() noexcept
   local_ip.reset();
   remote_ip.reset();
   remote_port.reset();
+  send_buffer.clear();
+  send_off = 0;
+  pending_for_reader.clear();
+  peer_window = 0;
 }
 
 void TCPConnection::sendPacket(std::uint32_t seq, std::uint32_t ack, std::uint8_t flags, std::span<const std::byte> payload)
@@ -412,6 +450,13 @@ void TCPConnection::setEndpoints(std::uint32_t local_ip, std::uint16_t local_por
   this->remote_port = remote_port;
   initial_seq = randomSequenceNumber();
   peer_closed = false;
+  send_next = 0;
+  send_base = 0;
+  send_buffer.clear();
+  send_off = 0;
+  pending_for_reader.clear();
+  peer_window = 0;
+  congestion_window = default_congestion_window;
 }
 
 bool TCPConnection::belongs(const ReceivedPacket &packet) const noexcept
@@ -431,6 +476,18 @@ bool TCPConnection::belongs(const ReceivedPacket &packet) const noexcept
 }
 
 std::optional<ReceivedPacket> TCPConnection::receive(std::chrono::steady_clock::time_point deadline)
+{
+  if (!pending_for_reader.empty())
+  {
+    auto packet = std::move(pending_for_reader.front());
+    pending_for_reader.erase(pending_for_reader.begin());
+    return packet;
+  }
+
+  return receiveFromNetwork(deadline);
+}
+
+std::optional<ReceivedPacket> TCPConnection::receiveFromNetwork(std::chrono::steady_clock::time_point deadline)
 {
   std::array<std::byte, max_packet_size> buffer;
 
@@ -467,6 +524,9 @@ std::optional<ReceivedPacket> TCPConnection::receive(std::chrono::steady_clock::
       throw ConnectionReset{};
     }
 
+    // Every accepted segment carries the peer's current receive window.
+    peer_window = packet->segment.header().window();
+
     // Only SYN and SYN-ACK segments carry the peer's MSS
     if ((packet->segment.header().flags() & TCPHeader::syn) != 0)
       peer_mss = packet->segment.mss();
@@ -481,4 +541,170 @@ std::size_t TCPConnection::maxPayload() const noexcept
   const std::uint16_t usable = peer_mss && *peer_mss != 0 ? *peer_mss : default_peer_mss;
 
   return std::min(TCPSegment::max_segment_size, usable);
+}
+
+std::size_t TCPConnection::congestionWindow() const noexcept
+{
+  return congestion_window;
+}
+
+void TCPConnection::write(std::span<const std::byte> data)
+{
+  if (!local_ip || !local_port || !remote_ip || !remote_port)
+    throw std::logic_error{"write: endpoints are not set"};
+
+  send_buffer.insert(send_buffer.end(), data.begin(), data.end());
+  awaitAcknowledgments();
+}
+
+void TCPConnection::transmitNewData()
+{
+  // In flight, never past both the congestion window and the peer's window.
+  const std::size_t allowed = std::min(congestionWindow(), static_cast<std::size_t>(peer_window));
+  std::size_t in_flight = static_cast<std::size_t>(send_next - send_base);
+
+  while (in_flight < allowed && send_off + in_flight < send_buffer.size())
+  {
+    const std::size_t room = allowed - in_flight;
+    const std::size_t available = send_buffer.size() - (send_off + in_flight);
+    const std::size_t chunk = std::min(maxPayload(), std::min(room, available));
+    if (chunk == 0)
+      break;
+
+    const bool opens_flight = in_flight == 0;
+    sendPacket(send_next, receive_next, TCPHeader::ack, std::span{send_buffer}.subspan(send_off + in_flight, chunk));
+    send_next += static_cast<std::uint32_t>(chunk);
+    in_flight += chunk;
+
+    if (opens_flight)
+    {
+      const auto now = std::chrono::steady_clock::now();
+      time_sent = now;
+      last_ack_time = now;
+    }
+  }
+}
+
+void TCPConnection::retransmitOldest()
+{
+  const auto in_flight = static_cast<std::size_t>(send_next - send_base);
+  if (in_flight == 0 || send_off >= send_buffer.size())
+    return;
+
+  const auto available = send_buffer.size() - send_off;
+  const auto chunk = std::min(in_flight, std::min(maxPayload(), available));
+  if (chunk == 0)
+    return;
+
+  sendPacket(send_base, receive_next, TCPHeader::ack, std::span{send_buffer}.subspan(send_off, chunk));
+  time_sent = std::chrono::steady_clock::now();
+}
+
+void TCPConnection::acceptAcknowledgment(const ReceivedPacket &packet)
+{
+  const auto &tcp_header = packet.segment.header();
+  if ((tcp_header.flags() & TCPHeader::ack) == 0)
+    return;
+
+  const auto ack = tcp_header.acknowledgmentNumber();
+  // No new bytes, or the ACK runs past anything we have sent.
+  if (static_cast<std::int32_t>(ack - send_base) <= 0)
+    return;
+  if (static_cast<std::int32_t>(ack - send_next) > 0)
+    return;
+
+  const auto newly = static_cast<std::size_t>(ack - send_base);
+  if (send_off > send_buffer.size() || newly > send_buffer.size() - send_off)
+    return;
+
+  send_off += newly;
+  send_base = ack;
+
+  const auto now = std::chrono::steady_clock::now();
+  last_ack_time = now;
+  // The oldest outstanding segment changed: start its timer from this ACK.
+  if (send_base != send_next)
+    time_sent = now;
+
+  if (send_off == send_buffer.size())
+  {
+    send_buffer.clear();
+    send_off = 0;
+  }
+}
+
+void TCPConnection::noteReceived(ReceivedPacket packet)
+{
+  acceptAcknowledgment(packet);
+
+  // Our handshake ACK was lost, so the peer is still answering the SYN.
+  if ((packet.segment.header().flags() & TCPHeader::syn) != 0)
+  {
+    sendPacket(send_next, receive_next, TCPHeader::ack);
+    return;
+  }
+
+  parkForReader(std::move(packet));
+}
+
+void TCPConnection::parkForReader(ReceivedPacket packet)
+{
+  const auto flags = packet.segment.header().flags();
+  if (packet.segment.payload().empty() && (flags & TCPHeader::fin) == 0)
+    return;
+
+  pending_for_reader.push_back(std::move(packet));
+}
+
+void TCPConnection::acknowledgeParkedFin()
+{
+  if (peer_closed)
+    return;
+
+  for (const auto &packet : pending_for_reader)
+  {
+    if ((packet.segment.header().flags() & TCPHeader::fin) == 0)
+      continue;
+
+    acknowledgeFin(packet);
+    return;
+  }
+}
+
+void TCPConnection::awaitAcknowledgments()
+{
+  if (send_off >= send_buffer.size())
+  {
+    send_buffer.clear();
+    send_off = 0;
+    return;
+  }
+
+  // A new flight waits 10s from now, not from whenever the handshake finished.
+  if (send_next == send_base)
+    last_ack_time = std::chrono::steady_clock::now();
+
+  while (send_off < send_buffer.size())
+  {
+    if (std::chrono::steady_clock::now() - last_ack_time >= acknowledgment_timeout)
+    {
+      forgetEndpoints();
+      throw ConnectionTimeout{};
+    }
+
+    transmitNewData();
+
+    if (send_next != send_base && std::chrono::steady_clock::now() - time_sent >= retransmit_interval)
+      retransmitOldest();
+
+    auto wake = last_ack_time + acknowledgment_timeout;
+    if (send_next != send_base)
+      wake = std::min(wake, time_sent + retransmit_interval);
+
+    if (auto packet = receiveFromNetwork(wake))
+      noteReceived(std::move(*packet));
+  }
+
+  send_buffer.clear();
+  send_off = 0;
 }
