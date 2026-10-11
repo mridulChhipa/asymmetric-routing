@@ -1,6 +1,8 @@
 #include "client.hpp"
+#include "../tcp/tcp.hpp"
 
 #include <cstring>
+#include <random>
 #include <sstream>
 
 #include <netdb.h>
@@ -391,23 +393,40 @@ int main(int argc, char *argv[])
     return 2;
 
   const auto request = buildRequest(*url);
-  (void)address;
   (void)request;
+
+  // One source port for this connection, chosen just before the handshake.
+  TCPConnection connection;
+  std::random_device entropy;
+  const std::uint16_t source_port = std::uniform_int_distribution<std::uint16_t>{61000, 65535}(entropy);
+  if (!connection.openConnection(*address, url->port, source_port))
+    return 2;
 
   std::vector<std::byte> response;
 
   const std::string raw(reinterpret_cast<const char *>(response.data()), response.size());
   const auto split = raw.find("\r\n\r\n");
   if (split == std::string::npos)
+  {
+    connection.closeConnection();
     return 2;
+  }
 
   const auto head = parseHeaders(std::string_view(raw).substr(0, split + 4));
   if (!head)
+  {
+    connection.closeConnection();
     return 2;
+  }
 
   const auto body = decodeBody(*head, std::span<const std::byte>(response.data(), response.size()).subspan(split + 4));
   if (!body)
+  {
+    connection.closeConnection();
     return 2;
+  }
 
-  return writeOutput(*head, *body, options->outfile);
+  const int status = writeOutput(*head, *body, options->outfile);
+  connection.closeConnection();
+  return status;
 }
