@@ -252,6 +252,8 @@ try
       send_base = send_next;
       receive_next = seq + 1;
       last_ack_time = std::chrono::steady_clock::now();
+      // The peer's MSS is known now, so the window can start at one segment.
+      resetCongestion();
       // Anything already in this segment is left for the reader. T11 delivers it.
       parkForReader(std::move(*reply));
       sendPacket(send_next, receive_next, TCPHeader::ack);
@@ -308,6 +310,8 @@ void TCPConnection::awaitConnection(std::uint16_t local_port)
             send_next = initial_seq + 1;
             send_base = send_next;
             last_ack_time = std::chrono::steady_clock::now();
+            // The peer's MSS arrived on the SYN, so the window starts at one segment.
+            resetCongestion();
             // A request carried on this ACK is left for the reader. T11 delivers it.
             parkForReader(std::move(*reply));
             return;
@@ -468,7 +472,7 @@ void TCPConnection::setEndpoints(std::uint32_t local_ip, std::uint16_t local_por
   send_off = 0;
   pending_for_reader.clear();
   peer_window = 0;
-  congestion_window = default_congestion_window;
+  resetCongestion();
   clearReceive();
 }
 
@@ -561,6 +565,85 @@ std::size_t TCPConnection::congestionWindow() const noexcept
   return congestion_window;
 }
 
+void TCPConnection::resetCongestion() noexcept
+{
+  ssthresh = initial_ssthresh;
+  congestion_window = maxPayload();
+  cwnd_unacked = 0;
+  dup_acks = 0;
+  loss_reduced = false;
+  in_fast_recovery = false;
+}
+
+std::size_t TCPConnection::halved(std::size_t window) const noexcept
+{
+  // Two segments is the smallest threshold that still lets a later slow start leave the floor.
+  const std::size_t floor = 2 * maxPayload();
+  const std::size_t half = window / 2;
+  if (half < floor)
+    return floor;
+  return half;
+}
+
+void TCPConnection::growWindow(std::size_t newly)
+{
+  dup_acks = 0;
+  in_fast_recovery = false;
+  loss_reduced = false;
+
+  const std::size_t mss = maxPayload();
+  if (mss == 0 || newly == 0 || congestion_window == 0)
+    return;
+
+  // Slow start doubles the window each round trip: one new segment per ACK.
+  if (congestion_window < ssthresh)
+  {
+    congestion_window += std::min(newly, mss);
+    return;
+  }
+
+  // Congestion avoidance adds one segment after a full window has been acknowledged.
+  cwnd_unacked += newly;
+  while (cwnd_unacked >= congestion_window)
+  {
+    cwnd_unacked -= congestion_window;
+    congestion_window += mss;
+  }
+}
+
+void TCPConnection::onDuplicateAck()
+{
+  // Nothing is missing, or this loss already cut the window.
+  if (send_next == send_base || loss_reduced || in_fast_recovery)
+    return;
+
+  if (++dup_acks < 3)
+    return;
+
+  ssthresh = halved(congestion_window);
+  congestion_window = ssthresh;
+  cwnd_unacked = 0;
+  dup_acks = 0;
+  loss_reduced = true;
+  in_fast_recovery = true;
+  retransmitOldest();
+}
+
+void TCPConnection::onTimeout()
+{
+  // The same segment is resent every timeout. Halve only on the first of those.
+  if (!loss_reduced)
+  {
+    ssthresh = halved(congestion_window);
+    loss_reduced = true;
+  }
+
+  congestion_window = maxPayload();
+  cwnd_unacked = 0;
+  dup_acks = 0;
+  in_fast_recovery = false;
+}
+
 void TCPConnection::write(std::span<const std::byte> data)
 {
   if (!local_ip || !local_port || !remote_ip || !remote_port)
@@ -620,9 +703,16 @@ void TCPConnection::acceptAcknowledgment(const ReceivedPacket &packet)
     return;
 
   const auto ack = tcp_header.acknowledgmentNumber();
-  // No new bytes, or the ACK runs past anything we have sent.
-  if (static_cast<std::int32_t>(ack - send_base) <= 0)
+  const auto progress = static_cast<std::int32_t>(ack - send_base);
+  // An older ACK is stale. One that repeats send_base is a duplicate.
+  if (progress < 0)
     return;
+  if (progress == 0)
+  {
+    onDuplicateAck();
+    return;
+  }
+  // The ACK runs past anything we have sent.
   if (static_cast<std::int32_t>(ack - send_next) > 0)
     return;
 
@@ -644,6 +734,8 @@ void TCPConnection::acceptAcknowledgment(const ReceivedPacket &packet)
     send_buffer.clear();
     send_off = 0;
   }
+
+  growWindow(newly);
 }
 
 void TCPConnection::noteReceived(ReceivedPacket packet)
@@ -702,7 +794,10 @@ void TCPConnection::awaitAcknowledgments()
     transmitNewData();
 
     if (send_next != send_base && std::chrono::steady_clock::now() - time_sent >= retransmit_interval)
+    {
+      onTimeout();
       retransmitOldest();
+    }
 
     auto wake = last_ack_time + acknowledgment_timeout;
     if (send_next != send_base)

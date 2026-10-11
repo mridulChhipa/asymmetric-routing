@@ -184,9 +184,21 @@ class TCPConnection
   std::chrono::steady_clock::time_point time_sent{};
   // When the peer last acknowledged something new.
   std::chrono::steady_clock::time_point last_ack_time{};
-  // Bytes T14 is willing to have unacknowledged. T10 only reads this.
-  static constexpr std::size_t default_congestion_window = 65535;
-  std::size_t congestion_window = default_congestion_window;
+  // Reno. The threshold starts at the advertised window. The congestion window
+  // starts at one MSS once the peer's MSS is known. Loss sets the threshold to
+  // half the congestion window and does not add the extra three segments some
+  // fast-recovery texts put back.
+  static constexpr std::size_t initial_ssthresh = 65535;
+  std::size_t ssthresh = initial_ssthresh;
+  std::size_t congestion_window = 0;
+  // Bytes acknowledged in the current congestion-avoidance round.
+  std::size_t cwnd_unacked = 0;
+  // ACKs that left send_base unchanged while data was still in flight.
+  std::size_t dup_acks = 0;
+  // This loss has already halved the window. Another signal waits for a new ACK.
+  bool loss_reduced = false;
+  // The oldest segment was resent because three duplicate ACKs arrived.
+  bool in_fast_recovery = false;
 
   // Payload and FIN segments that arrived while we were sending. receive()
   // returns them first, and read() is what turns them into in-order bytes.
@@ -210,8 +222,18 @@ class TCPConnection
   // Whether a received packet was sent by the remote end to the local end.
   [[nodiscard]] bool belongs(const ReceivedPacket &packet) const noexcept;
 
-  // Value T14 will drive. Until then it is default_congestion_window.
+  // Bytes Reno currently allows to be unacknowledged.
   [[nodiscard]] std::size_t congestionWindow() const noexcept;
+  // Back to one MSS and the initial slow-start threshold.
+  void resetCongestion() noexcept;
+  // Slow start, or congestion avoidance, for `newly` acknowledged bytes.
+  void growWindow(std::size_t newly);
+  // Three duplicate ACKs: halve the window and resend the oldest segment.
+  void onDuplicateAck();
+  // Retransmission timeout: halve the threshold and shrink the window to one MSS.
+  void onTimeout();
+  // Half of `window`, and never below two segments.
+  [[nodiscard]] std::size_t halved(std::size_t window) const noexcept;
 
   // Transmits buffered bytes that still fit in the send window.
   void transmitNewData();
