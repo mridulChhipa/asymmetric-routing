@@ -20,6 +20,8 @@ namespace
 {
   namespace fs = std::filesystem;
 
+  // The most of a request head kept in memory. A longer head is still read to
+  // its end; only the request line, at its start, chooses the response.
   constexpr std::size_t max_request_head = 1024 * 1024;
 
   struct Request
@@ -208,16 +210,21 @@ namespace
   void serveConnection(TCPConnection &connection, const fs::path &docroot)
   {
     std::string request_head;
+    // The last bytes read, so a blank line split across two reads is still found
+    std::string recent;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    while (request_head.find("\r\n\r\n") == std::string::npos && request_head.size() <= max_request_head)
+    while (recent.find("\r\n\r\n") == std::string::npos)
     {
       const auto chunk = connection.read(deadline);
       if (chunk.empty())
         return;
-      request_head.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
+      const std::string_view text{reinterpret_cast<const char *>(chunk.data()), chunk.size()};
+      if (request_head.size() < max_request_head)
+        request_head.append(text.substr(0, max_request_head - request_head.size()));
+      if (recent.size() > 3)
+        recent.erase(0, recent.size() - 3);
+      recent.append(text);
     }
-    if (request_head.find("\r\n\r\n") == std::string::npos)
-      return;
 
     const auto request = parseRequestLine(request_head);
     const Response response = request ? makeResponse(*request, docroot)
@@ -321,6 +328,16 @@ int main(int argc, char *argv[])
     {
       std::cerr << "connection handling failed: " << error.what() << '\n';
     }
-    connection.closeConnection();
+
+    // A failed teardown abandons this connection. The next awaitConnection()
+    // forgets its endpoints, so the server keeps accepting.
+    try
+    {
+      connection.closeConnection();
+    }
+    catch (const std::exception &error)
+    {
+      std::cerr << "connection teardown failed: " << error.what() << '\n';
+    }
   }
 }

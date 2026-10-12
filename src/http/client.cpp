@@ -384,10 +384,17 @@ int writeOutput(const ResponseHead &head, std::span<const std::byte> body, const
     if (!out)
       return 2;
     out.write(reinterpret_cast<const char*>(body.data()), body.size());
+    // Buffered bytes reach the file only on close, so a full disk shows up there
+    out.close();
+    if (!out)
+      return 2;
   }
   else
   {
     std::cout.write(reinterpret_cast<const char*>(body.data()), body.size());
+    std::cout.flush();
+    if (!std::cout)
+      return 2;
   }
 
   if (head.status_code >= 200 && head.status_code <= 299)
