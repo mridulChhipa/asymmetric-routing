@@ -2,3 +2,7 @@
 *.html
 *.log
 build/
+.github
+.vscode
+viva/
+IP Datagram.png
