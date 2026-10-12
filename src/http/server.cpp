@@ -164,9 +164,22 @@ namespace
     if (!input)
       throw std::system_error{errno, std::generic_category(), "open requested file"};
 
-    std::vector<char> bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    if (!input.eof())
+    // istreambuf_iterator reads the streambuf directly, so a full read leaves
+    // eofbit unset. Size the buffer from the file and use read(), which reports
+    // a short read in gcount().
+    input.seekg(0, std::ios::end);
+    const auto length = input.tellg();
+    input.seekg(0, std::ios::beg);
+    if (!input || length < 0)
       throw std::system_error{errno != 0 ? errno : EIO, std::generic_category(), "read requested file"};
+
+    std::vector<char> bytes(static_cast<std::size_t>(length));
+    if (!bytes.empty())
+    {
+      input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      if (input.gcount() != static_cast<std::streamsize>(bytes.size()))
+        throw std::system_error{errno != 0 ? errno : EIO, std::generic_category(), "read requested file"};
+    }
 
     std::vector<std::byte> body(bytes.size());
     if (!bytes.empty())
