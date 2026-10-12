@@ -8,8 +8,9 @@
 \usepackage{xcolor}
 \usepackage[hidelinks]{hyperref}
 
-% Looks in images/ first (folder uploaded as-is), then the project root (flattened).
-\graphicspath{{images/}{./}}
+% Looks in images/ and its subfolders first (folder uploaded as-is), then the
+% project root (flattened). No spaces in any path, for Overleaf compatibility.
+\graphicspath{{images/}{images/network_adapter_settings/}{./}}
 \captionsetup{font=small,labelfont=bf}
 \setlength{\parskip}{0.4em}
 \setlength{\parindent}{0pt}
@@ -62,7 +63,56 @@ Hosts (client, server) have \texttt{ip\_forward=0}; routers (r1, r2) have
 default route via r2; r2 has \emph{no} default route and reaches the client with
 a host route over Link~D.
 
-% TODO: if required, also add the VirtualBox adapter-settings screenshots here.
+\subsection*{Network adapter settings}
+On every VM, \textbf{Adapter 1 is a NAT interface used only for SSH access and
+package installation}; it carries no assignment traffic and is omitted below. All
+assignment traffic uses the internal-network adapters shown here, each attached
+to an isolated VirtualBox \emph{Internal Network} (\texttt{LAN\_A}, \texttt{LAN\_B},
+\texttt{LAN\_C}, \texttt{LINK\_D}) with the virtual cable connected.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.49\linewidth}\centering
+\includegraphics[width=\linewidth]{c2.jpeg}
+\end{minipage}\hfill
+\begin{minipage}{0.49\linewidth}\centering
+\includegraphics[width=\linewidth]{c3.jpeg}
+\end{minipage}
+\caption{\textbf{client:} Adapter 2 $\to$ \texttt{LAN\_A}, Adapter 3 $\to$ \texttt{LINK\_D}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.49\linewidth}\centering
+\includegraphics[width=\linewidth]{r2.jpeg}
+\end{minipage}\hfill
+\begin{minipage}{0.49\linewidth}\centering
+\includegraphics[width=\linewidth]{r3.jpeg}
+\end{minipage}
+\caption{\textbf{r1:} Adapter 2 $\to$ \texttt{LAN\_A}, Adapter 3 $\to$ \texttt{LAN\_B}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.32\linewidth}\centering
+\includegraphics[width=\linewidth]{r22.jpeg}
+\end{minipage}\hfill
+\begin{minipage}{0.32\linewidth}\centering
+\includegraphics[width=\linewidth]{r23.jpeg}
+\end{minipage}\hfill
+\begin{minipage}{0.32\linewidth}\centering
+\includegraphics[width=\linewidth]{r24.jpeg}
+\end{minipage}
+\caption{\textbf{r2:} Adapter 2 $\to$ \texttt{LAN\_B}, Adapter 3 $\to$ \texttt{LAN\_C}, Adapter 4 $\to$ \texttt{LINK\_D}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.49\linewidth]{s2.jpeg}
+\caption{\textbf{server:} Adapter 2 $\to$ \texttt{LAN\_C}.}
+\end{figure}
+
+\subsection*{Addresses, routes and link state}
 
 \begin{figure}[H]
 \centering
