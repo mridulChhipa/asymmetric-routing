@@ -16,18 +16,18 @@ C++20, compiled with `g++` (`-std=c++20 -Wall -Wextra -O2`). The HTTP client and
 
 ## Machines
 
-Four Ubuntu VMs: **client**, **r1**, **r2**, and **server**. Copy this repository to `~/asymmetric-routing` on each VM before removing NAT. r1 and r2 only need `netcfg/`. The client and the server need the whole tree.
+Four Ubuntu VMs: **client**, **r1**, **r2**, and **server**. Copy this repository to `~/asymmetric-routing` on each VM. r1 and r2 only need `netcfg/`. The client and the server need the whole tree.
 
 While NAT is still attached, on the client and the server:
 
 ```sh
 sudo apt update
-sudo apt install -y build-essential python3 curl wget traceroute tcpdump ethtool
+sudo apt install -y build-essential python3 curl wget tcpdump ethtool iptables
 ```
 
-r1 and r2 need no packages.
+r1 and r2 need no extra packages. After the packages are installed, detach NAT. The names below are the internal NICs on these VMs (`eth1`, `eth2`, `eth3`). Run `ip -br link` and substitute the names if they differ.
 
-Shut down all four VMs, disable only the NAT adapter on each, and start them again. Internal adapters stay as they are. Run each `netcfg` script once per boot, as root. Interface names below assume the old NAT NIC was `enp0s3` and the internal NICs are `enp0s8`, `enp0s9`, and `enp0s10`. Check `ip -br link` and change `IF_*` if the names differ.
+Run each `netcfg` script once per boot, as root, before any of the downloads.
 
 ## Build
 
@@ -35,13 +35,64 @@ On the client and on the server:
 
 ```sh
 cd ~/asymmetric-routing
-chmod +x netcfg/*.sh client/run-client server/run-server
 make
+chmod +x netcfg/*.sh client/run-client server/run-server
 ```
 
 `make clean` removes `build/`.
 
-On the server, create the files the later downloads use. `blob.bin` is 200 KB.
+## Network
+
+Configure the routers first, then the two hosts. Arguments are the interface names from the handout: `client.sh IF_A IF_D`, `r1.sh IF_A IF_B`, `r2.sh IF_B IF_C IF_D`, `server.sh IF_C`.
+
+On **r1** (`eth1` is LAN A, `eth2` is LAN B):
+
+```sh
+cd ~/asymmetric-routing
+sudo ./netcfg/r1.sh eth1 eth2
+```
+
+On **r2** (`eth1` is LAN B, `eth2` is LAN C, `eth3` is Link D):
+
+```sh
+cd ~/asymmetric-routing
+sudo ./netcfg/r2.sh eth1 eth2 eth3
+```
+
+On the **client** (`eth1` is LAN A, `eth2` is Link D):
+
+```sh
+cd ~/asymmetric-routing
+sudo ./netcfg/client.sh eth1 eth2
+```
+
+On the **server** (`eth1` is LAN C):
+
+```sh
+cd ~/asymmetric-routing
+sudo ./netcfg/server.sh eth1
+```
+
+## Raw sockets
+
+The client and the server send TCP through raw sockets, so the kernel still emits its own RST for those flows. Drop those RSTs before starting either program. Replies from the server arrive on the client’s Link D interface (`eth2`); turn off receive offload there so segments are not merged before the raw socket sees them.
+
+On the **client**:
+
+```sh
+sudo iptables -A OUTPUT -p tcp --sport 61000:65535 --tcp-flags RST RST -j DROP
+sudo ethtool -K eth2 gro off lro off
+```
+
+On the **server**, the `--sport` value is the port passed to `run-server` (`8080` below). This rule does not affect the standard server on port 8000.
+
+```sh
+sudo iptables -A OUTPUT -p tcp --sport 8080 --tcp-flags RST RST -j DROP
+```
+
+## Files on the server
+
+Create the document root before starting either server. `blob.bin` is 200 KB. Stay in the repository root for these commands; do not `cd www` first.
 
 ```sh
 cd ~/asymmetric-routing
@@ -51,125 +102,16 @@ dd if=/dev/urandom of=www/blob.bin bs=1024 count=200
 md5sum www/index.html www/blob.bin
 ```
 
-## Network configuration
+## Download from a standard web server
 
-The programs use raw sockets, so the kernel will emit its own TCP RST for these flows. Drop those RSTs, and turn off segmentation offload on the internal NICs, or the transfers fail.
-
-On the client (`enp0s8` is LAN A, `enp0s9` is Link D):
-
-```sh
-sudo ethtool -K enp0s8 tso off gso off gro off tx off rx off
-sudo ethtool -K enp0s9 tso off gso off gro off tx off rx off
-sudo iptables -A OUTPUT -p tcp -d 10.10.3.10 --tcp-flags RST RST -j DROP
-```
-
-On the server (`enp0s8` is LAN C). The `--sport` value must be the port passed to `run-server` (`8080` below):
-
-```sh
-sudo ethtool -K enp0s8 tso off gso off gro off tx off rx off
-sudo iptables -A OUTPUT -p tcp --sport 8080 --tcp-flags RST RST -j DROP
-```
-
-### r1
-
-`IF_A` is LAN A, `IF_B` is LAN B.
-
-```sh
-cd ~/asymmetric-routing
-ip -br link
-IF_A=enp0s8
-IF_B=enp0s9
-sudo ./netcfg/r1.sh "$IF_A" "$IF_B"
-ip -br addr
-ip route
-sysctl net.ipv4.ip_forward
-sysctl net.ipv4.conf.all.rp_filter
-sysctl "net.ipv4.conf.${IF_A}.rp_filter"
-sysctl "net.ipv4.conf.${IF_B}.rp_filter"
-```
-
-### r2
-
-`IF_B` is LAN B, `IF_C` is LAN C, `IF_D` is Link D.
-
-```sh
-cd ~/asymmetric-routing
-ip -br link
-IF_B=enp0s8
-IF_C=enp0s9
-IF_D=enp0s10
-sudo ./netcfg/r2.sh "$IF_B" "$IF_C" "$IF_D"
-ip -br addr
-ip route
-sysctl net.ipv4.ip_forward
-sysctl net.ipv4.conf.all.rp_filter
-sysctl "net.ipv4.conf.${IF_B}.rp_filter"
-sysctl "net.ipv4.conf.${IF_C}.rp_filter"
-sysctl "net.ipv4.conf.${IF_D}.rp_filter"
-```
-
-### client
-
-`IF_A` is LAN A, `IF_D` is Link D.
-
-```sh
-cd ~/asymmetric-routing
-ip -br link
-IF_A=enp0s8
-IF_D=enp0s9
-sudo ./netcfg/client.sh "$IF_A" "$IF_D"
-ip -br addr
-ip route
-sysctl net.ipv4.ip_forward
-sysctl net.ipv4.conf.all.rp_filter
-sysctl "net.ipv4.conf.${IF_A}.rp_filter"
-sysctl "net.ipv4.conf.${IF_D}.rp_filter"
-```
-
-### server
-
-`IF_C` is LAN C.
-
-```sh
-cd ~/asymmetric-routing
-ip -br link
-IF_C=enp0s8
-sudo ./netcfg/server.sh "$IF_C"
-ip -br addr
-ip route
-sysctl net.ipv4.ip_forward
-sysctl net.ipv4.conf.all.rp_filter
-sysctl "net.ipv4.conf.${IF_C}.rp_filter"
-```
-
-## Check the path
-
-Client to server should be client, r1, r2, server. Server to client should be server, r2, client.
-
-On the client:
-
-```sh
-ping -c 3 10.10.3.10
-traceroute -n 10.10.3.10
-```
-
-On the server:
-
-```sh
-ping -c 3 10.10.1.10
-traceroute -n 10.10.1.10
-```
-
-## Run against a standard web server
-
-On the server, leave this running:
+On the **server**, leave this running in its own terminal. It serves the `www` directory on port 8000. Stop it with Ctrl-C after the checks below.
 
 ```sh
 cd ~/asymmetric-routing/www
 python3 -m http.server 8000 --bind 10.10.3.10
 ```
 
-On the client:
+On the **client**:
 
 ```sh
 cd ~/asymmetric-routing
@@ -183,28 +125,28 @@ md5sum html-from-client.html html-from-curl.html
 md5sum bin-from-client.bin bin-from-curl.bin
 ```
 
-A `2xx` response exits `0`. Any other complete response exits `1`. Anything else exits `2`. Stop the Python server with Ctrl-C when finished.
+Each pair of checksums must match. A complete 2xx response exits `0`. Any other complete response exits `1`. Anything else (invalid URL, DNS failure, connection refused, timeout, incomplete body) exits `2`.
 
 `run-client` takes `URL [-o OUTFILE] [--log LOGFILE]`. The URL form is `http://HOST[:PORT][/PATH]`. The default port is 80 and the default path is `/`.
 
-## Run against this server
+## Download from this server
 
-On the server, leave this running:
+Stop the Python server if it is still running, then on the **server** leave this running. It serves `./www` on port 8080, one connection at a time, until killed.
 
 ```sh
 cd ~/asymmetric-routing
 sudo ./server/run-server -p 8080 -d ./www --log server.log
 ```
 
-`run-server` takes `[-p PORT] [-d DOCROOT] [--log LOGFILE]`. The default port is 8080 and the default document root is `./www`. It serves one connection at a time until killed.
+`run-server` takes `[-p PORT] [-d DOCROOT] [--log LOGFILE]`. The default port is 8080 and the default document root is `./www`.
 
-On the client, terminal 1, leave the capture running and stop it with Ctrl-C after the download:
+On the **client**, terminal 1, start the capture and leave it running. Stop it with Ctrl-C after the three downloads finish.
 
 ```sh
 sudo tcpdump -nn -i any 'host 10.10.3.10 and tcp'
 ```
 
-On the client, terminal 2:
+On the **client**, terminal 2, only after `tcpdump` is listening:
 
 ```sh
 cd ~/asymmetric-routing
@@ -215,7 +157,7 @@ wget -O wget.bin 'http://10.10.3.10:8080/blob.bin'
 md5sum ours.bin curl.bin wget.bin
 ```
 
-On the server, this sum must match the three sums above:
+On the **server**, this sum must match the three sums above:
 
 ```sh
 md5sum ~/asymmetric-routing/www/blob.bin

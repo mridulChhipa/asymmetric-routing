@@ -23,6 +23,8 @@ rfc - 7230, 9112
     5. printf '%s\n' '<!doctype html><html><body><h1>assignment 3</h1></body></html>' > www/index.html
     6. dd if=/dev/urandom of=www/blob.bin bs=1024 count=200
 
+    7. sudo ./server/run-server -p 8080 -d ./www --log server.log
+
 - Client:
     1. cd ~/asymmetric-routing && make && chmod +x netcfg/*.sh client/run-client server/run-server
     2. sudo ./netcfg/client.sh eth1 eth2
@@ -34,4 +36,13 @@ rfc - 7230, 9112
     8. curl -o bin-from-curl.bin 'http://10.10.3.10:8000/blob.bin'
     9. md5sum html-from-client.html html-from-curl.html
     10. md5sum bin-from-client.bin bin-from-curl.bin
+    
+    11. Terminal 1: sudo tcpdump -nn -i any 'host 10.10.3.10 and tcp'
+    12. Terminal 2: 
+        sudo ./client/run-client 'http://10.10.3.10:8080/blob.bin' -o ours.bin --log ours.log; echo "ours_exit:$?"
+        curl -o curl.bin 'http://10.10.3.10:8080/blob.bin'
+        wget -O wget.bin 'http://10.10.3.10:8080/blob.bin'
+        md5sum ours.bin curl.bin wget.bin
+
+    
 
