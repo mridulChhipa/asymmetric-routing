@@ -1,0 +1,283 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+% Looks in images/ first (folder uploaded as-is), then the project root (flattened).
+\graphicspath{{images/}{./}}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+
+\title{\vspace{-1.5em}COL334 Assignment 3\\\large TCP/IPv4 over Raw Sockets --- Report}
+\author{\texttt{Mridul Chhipa [2024CS10411]}, \texttt{Harsh Verma [2024CS10499]}}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+%==============================================================
+\section*{Setup}
+%==============================================================
+Four Ubuntu VMs (VirtualBox) connected by four isolated internal networks:
+LAN~A, LAN~B, LAN~C and the point-to-point Link~D. Each VM is attached only to
+its internal networks; addresses and routes are configured by hand through the
+\texttt{netcfg} scripts. The client and server run our own TCP/IPv4 stack over
+raw sockets; r1 and r2 only forward.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Machine & Interface & Network & Address \\
+\midrule
+client & \texttt{enp0s8} & LAN A & \texttt{10.10.1.10/24} \\
+client & \texttt{enp0s9} & Link D & \texttt{10.10.4.2/30} \\
+r1 & \texttt{enp0s8} & LAN A & \texttt{10.10.1.1/24} \\
+r1 & \texttt{enp0s9} & LAN B & \texttt{10.10.2.1/24} \\
+r2 & \texttt{enp0s8} & LAN B & \texttt{10.10.2.2/24} \\
+r2 & \texttt{enp0s9} & LAN C & \texttt{10.10.3.1/24} \\
+r2 & \texttt{enp0s10} & Link D & \texttt{10.10.4.1/30} \\
+server & \texttt{enp0s8} & LAN C & \texttt{10.10.3.10/24} \\
+\bottomrule
+\end{tabular}
+\caption{Addressing plan and interface mapping observed on the VMs.}
+\end{table}
+
+%==============================================================
+\section*{R1 --- Interface and routing configuration}
+%==============================================================
+Each \texttt{netcfg} script was run once per boot. The output below shows, for
+every machine, the applied \texttt{sysctl} settings (\texttt{ip\_forward} and
+\texttt{rp\_filter}), the resulting \texttt{ip route}, and \texttt{ip -br link}.
+Hosts (client, server) have \texttt{ip\_forward=0}; routers (r1, r2) have
+\texttt{ip\_forward=1}. r1 reaches every non-attached network through a single
+default route via r2; r2 has \emph{no} default route and reaches the client with
+a host route over Link~D.
+
+% TODO: if required, also add the VirtualBox adapter-settings screenshots here.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{client_ips.jpeg}
+\caption{\textbf{client:} \texttt{ip\_forward=0}; default route via r1
+(\texttt{10.10.1.1}) on LAN~A; Link~D directly connected.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{server_ips.jpeg}
+\caption{\textbf{server:} \texttt{ip\_forward=0}; single default route via r2
+(\texttt{10.10.3.1}) on LAN~C.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{r1_ips.jpeg}
+\caption{\textbf{r1:} \texttt{ip\_forward=1}; one default route via r2
+(\texttt{10.10.2.2}) covers LAN~C and Link~D; only connected routes otherwise.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{r2_ips.jpeg}
+\caption{\textbf{r2:} \texttt{ip\_forward=1}; \emph{no} default route; host route
+\texttt{10.10.1.10 via 10.10.4.2} (Link~D) plus \texttt{10.10.1.0/24 via 10.10.2.1}
+(via r1) for the rest of LAN~A.}
+\end{figure}
+
+%==============================================================
+\section*{R2 --- Traceroute and path asymmetry}
+%==============================================================
+The two directions take different paths, as required:
+
+\begin{itemize}\itemsep0.1em
+\item \textbf{client $\rightarrow$ server (3 hops):}
+\texttt{10.10.1.1} (r1) $\rightarrow$ \texttt{10.10.4.1} (r2) $\rightarrow$
+\texttt{10.10.3.10} (server). The client's default route sends traffic to r1,
+which forwards to r2, which delivers on LAN~C (path client\,$\to$\,r1\,$\to$\,r2\,$\to$\,server).
+\item \textbf{server $\rightarrow$ client (2 hops):}
+\texttt{10.10.3.1} (r2) $\rightarrow$ \texttt{10.10.1.10} (client). The server's
+default route sends traffic to r2, which forwards it straight over Link~D to the
+client (path server\,$\to$\,r2\,$\to$\,client), bypassing r1.
+\end{itemize}
+
+\textbf{Why r2's address differs between directions.} A hop's address is the
+source of the ICMP ``time exceeded'' r2 sends back, which is the interface r2
+uses to reach the \emph{probe's source}. On the forward trace the source is the
+client, and r2's route to \texttt{10.10.1.10} leaves on Link~D, so r2 appears as
+\texttt{10.10.4.1}. On the reverse trace the source is the server, reached on
+LAN~C, so r2 appears as \texttt{10.10.3.1}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.60\linewidth]{client_tracroute2.jpeg}
+\caption{client $\rightarrow$ server: \texttt{r1 $\to$ r2(Link D) $\to$ server} (3 hops).}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.60\linewidth]{server_traceroute2.jpeg}
+\caption{server $\rightarrow$ client: \texttt{r2(LAN C) $\to$ client} (2 hops), over Link~D.}
+\end{figure}
+
+%==============================================================
+\section*{R3 --- Reverse-path filtering}
+%==============================================================
+The grader starts with strict \texttt{rp\_filter=1} on \texttt{all} and every
+interface. The kernel uses $\max(\texttt{conf.all},\texttt{conf.}\langle if\rangle)$,
+so we relax (set to \texttt{2}, loose) \emph{only} the interfaces that receive
+packets whose return path leaves on a different interface, and keep everything
+else strict:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Machine & Interface (mode) & Reason \\
+\midrule
+client & Link~D \texttt{enp0s9} = 2 (loose) & server's replies arrive here, but the route to the server is via r1 (LAN~A) \\
+client & LAN~A \texttt{enp0s8} = 1 (strict) & symmetric \\
+r2 & LAN~B \texttt{enp0s8} = 2 (loose) & client packets arrive here, but the route back to the client is via Link~D \\
+r2 & LAN~C, Link~D = 1 (strict) & symmetric \\
+r1 & all = 1 (strict) & only forwards the symmetric forward path (A7) \\
+server & LAN~C = 1 (strict) & requests and replies both use LAN~C (A7) \\
+\bottomrule
+\end{tabular}
+\caption{Reverse-path filtering: strict everywhere except the two asymmetric ingress interfaces.}
+\end{table}
+
+The exact values are visible in the R1 screenshots: \texttt{enp0s9.rp\_filter=2}
+on the client and \texttt{enp0s8.rp\_filter=2} on r2; strict on r1 and server.
+
+%==============================================================
+\section*{R4 --- Downloading from a standard server}
+%==============================================================
+Our client downloaded an HTML page and a 200\,KB binary from a standard
+\texttt{python3 -m http.server} running on the server VM. Both exited with code
+\texttt{0} (2xx), and the \texttt{md5sum} of each file matches the same URL
+fetched with \texttt{curl}.
+
+\begin{itemize}\itemsep0.1em
+\item \texttt{index.html}: \texttt{5c647b618de6f497e249bcfa5d9d4362} (ours = curl)
+\item \texttt{blob.bin} (200\,KB): \texttt{6eda102cdd2b32e56283e4f71ba89cda} (ours = curl)
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{e4html.jpeg}
+\caption{HTML download: exit \texttt{0}, md5 matches curl.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{e4bin.jpeg}
+\caption{200\,KB binary download: exit \texttt{0}, md5 matches curl.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{e4server.jpeg}
+\caption{Standard server log: the \texttt{GET}s arrive from the client \texttt{10.10.1.10}.}
+\end{figure}
+
+%==============================================================
+\section*{R5 / Part E --- Serving to standard clients (interoperation)}
+%==============================================================
+Our server (\texttt{run-server -p 8080 -d ./www}) served the same 200\,KB file to
+\texttt{curl}, \texttt{wget} and our own client, all running on the client VM
+across the network. All three \texttt{md5sum}s are identical and equal the
+original file on the server --- establishing full client--server interoperation.
+
+\begin{center}\small
+\texttt{ours.bin = curl.bin = wget.bin = server original = 6eda102cdd2b32e56283e4f71ba89cda}
+\end{center}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{e5client.jpeg}
+\caption{Our client (exit \texttt{0}), \texttt{curl} and \texttt{wget} all fetch
+\texttt{blob.bin} from our server; identical md5sums.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{e5server.jpeg}
+\caption{Our server running; md5 of the original \texttt{www/blob.bin} matches the three downloads.}
+\end{figure}
+
+%==============================================================
+\section*{R6 --- Packet capture: reliability and congestion control}
+%==============================================================
+\texttt{tcpdump -nn -i any} on the client captured a complete connection of our
+client downloading \texttt{blob.bin} from our server (source port \texttt{65178}),
+followed by \texttt{curl} (\texttt{42188}) and \texttt{wget} (\texttt{33212}) for
+comparison. Note the physical asymmetry at the packet level: our client's
+segments leave \texttt{Out} on \texttt{enp0s8} (toward r1) while the server's
+segments arrive \texttt{In} on \texttt{enp0s9} (Link~D).
+
+\textbf{Our segments vs.\ kernel TCP.} Every segment we send carries a fixed
+advertised window of \texttt{65535} and, on the SYN/SYN-ACK only, a single
+\texttt{mss 1460} option --- no \texttt{sackOK}, \texttt{TS} or \texttt{wscale}
+(which \texttt{curl}/\texttt{wget} do use). This confirms we build the headers
+ourselves to spec.
+
+\textbf{Cumulative ACKs.} The client sends a cumulative ACK for every data
+segment: the acknowledgement number advances one MSS at a time
+(\texttt{ack 1461, 2921, 4381, \dots}), one pure ACK per received 1460-byte
+segment, up to the full \texttt{204903} bytes.
+
+\textbf{Congestion control (Reno).} The connection opens in slow start: the
+window starts at one MSS and grows by one segment per ACK (exponential), then
+switches to congestion avoidance (one MSS per RTT, linear). On this loss-free
+virtual link the window ramps up quickly and stays bounded by the peer's
+advertised window; a loss event (triple-duplicate ACK) would halve
+\texttt{ssthresh} and the window (fast retransmit/recovery), while a timeout
+($\le 1$\,s RTO) would drop the window to one MSS.
+
+\textbf{Retransmission and reordering.} Unacknowledged data is retransmitted on
+a $\le 1$\,s timeout and the connection is abandoned after 10\,s with no
+progress; out-of-order segments that fall inside the receive window are buffered
+and delivered to HTTP strictly in order and exactly once. The captured transfer
+was loss-free (\texttt{0 packets dropped by kernel}) and completes with a clean
+FIN/ACK teardown in both directions.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{e5d1.jpeg}
+\caption{Handshake and slow start of our client (\texttt{:65178}): SYN
+\texttt{Out} on \texttt{enp0s8}, SYN-ACK \texttt{In} on \texttt{enp0s9}
+(asymmetric); \texttt{mss 1460}, \texttt{win 65535}; a cumulative ACK per data
+segment.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{e5d4.jpeg}
+\caption{End of the transfer and FIN/ACK teardown; \texttt{791 packets captured,
+0 dropped by kernel}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{e5d2.jpeg}
+\caption{For comparison, a standard-client connection (\texttt{:42188}) showing
+the kernel's \texttt{sackOK,TS,wscale} options absent from our segments.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{e5d3.jpeg}
+\caption{A further standard-client connection (\texttt{:33212}) over the same
+asymmetric path.}
+\end{figure}
+
+\end{document}

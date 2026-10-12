@@ -1,0 +1,165 @@
+# Open r1, r2, client, and server yourself. NAT is still attached in this part.
+# Copy ~/asymmetric-routing onto each VM before you remove NAT.
+# r1 and r2 only need the netcfg scripts. Client and server need the whole project.
+
+# =============================================================================
+# CLIENT VM and SERVER VM — install while NAT is still attached.
+# r1 and r2 need no packages.
+# =============================================================================
+git clone https://github.com/mridulChhipa/asymmetric-routing
+sudo apt update
+sudo apt install -y build-essential python3 curl wget traceroute tcpdump
+
+# =============================================================================
+# CLIENT VM — build
+# =============================================================================
+cd ~/asymmetric-routing
+chmod +x netcfg/*.sh client/run-client server/run-server
+make
+
+# =============================================================================
+# SERVER VM — build and the files to download. blob.bin is 200 KB.
+# =============================================================================
+cd ~/asymmetric-routing
+chmod +x netcfg/*.sh client/run-client server/run-server
+make
+mkdir -p www
+printf '%s\n' '<!doctype html><html><body><h1>assignment 3</h1></body></html>' > www/index.html
+dd if=/dev/urandom of=www/blob.bin bs=1024 count=200
+md5sum www/index.html www/blob.bin
+
+# =============================================================================
+# Shut down all four VMs. In each VM's settings, disable only the NAT adapter.
+# Leave the internal adapters as they are. Start all four VMs again.
+# Then run ip -br link in each VM. The IF_* names below assume the old NAT NIC
+# was enp0s3 and the internal NICs are enp0s8, enp0s9, enp0s10.
+# If ip -br link shows other names, change IF_* before the script.
+# Run each netcfg script once per boot.
+# =============================================================================
+
+
+sudo ethtool -K enp0s8 tso off gso off gro off tx off rx off
+sudo ethtool -K enp0s9 tso off gso off gro off tx off rx off
+sudo iptables -A OUTPUT -p tcp --sport 8080 --tcp-flags RST RST -j DROP
+
+
+# =============================================================================
+# R1 VM — IF_A is the LAN A NIC, IF_B is the LAN B NIC.
+# =============================================================================
+cd ~/asymmetric-routing
+ip -br link
+IF_A=enp0s8
+IF_B=enp0s9
+sudo ./netcfg/r1.sh "$IF_A" "$IF_B"
+ip -br addr
+ip route
+sysctl net.ipv4.ip_forward
+sysctl net.ipv4.conf.all.rp_filter
+sysctl "net.ipv4.conf.${IF_A}.rp_filter"
+sysctl "net.ipv4.conf.${IF_B}.rp_filter"
+
+# =============================================================================
+# R2 VM — IF_B is LAN B, IF_C is LAN C, IF_D is Link D.
+# =============================================================================
+cd ~/asymmetric-routing
+ip -br link
+IF_B=enp0s8
+IF_C=enp0s9
+IF_D=enp0s10
+sudo ./netcfg/r2.sh "$IF_B" "$IF_C" "$IF_D"
+ip -br addr
+ip route
+sysctl net.ipv4.ip_forward
+sysctl net.ipv4.conf.all.rp_filter
+sysctl "net.ipv4.conf.${IF_B}.rp_filter"
+sysctl "net.ipv4.conf.${IF_C}.rp_filter"
+sysctl "net.ipv4.conf.${IF_D}.rp_filter"
+
+# =============================================================================
+# CLIENT VM — IF_A is LAN A, IF_D is Link D.
+# =============================================================================
+cd ~/asymmetric-routing
+ip -br link
+IF_A=enp0s8
+IF_D=enp0s9
+sudo ./netcfg/client.sh "$IF_A" "$IF_D"
+ip -br addr
+ip route
+sysctl net.ipv4.ip_forward
+sysctl net.ipv4.conf.all.rp_filter
+sysctl "net.ipv4.conf.${IF_A}.rp_filter"
+sysctl "net.ipv4.conf.${IF_D}.rp_filter"
+
+# =============================================================================
+# SERVER VM — IF_C is LAN C.
+# =============================================================================
+cd ~/asymmetric-routing
+ip -br link
+IF_C=enp0s8
+sudo ./netcfg/server.sh "$IF_C"
+ip -br addr
+ip route
+sysctl net.ipv4.ip_forward
+sysctl net.ipv4.conf.all.rp_filter
+sysctl "net.ipv4.conf.${IF_C}.rp_filter"
+
+# =============================================================================
+# Path check. Client -> server should be client, r1, r2, server.
+# Server -> client should be server, r2, client.
+# =============================================================================
+
+# CLIENT VM
+ping -c 3 10.10.3.10
+traceroute -n 10.10.3.10
+
+# SERVER VM
+ping -c 3 10.10.1.10
+traceroute -n 10.10.1.10
+
+# =============================================================================
+# Standard web server. Start it on the server, then run the client.
+# SERVER VM, terminal 1 (leave it running):
+# =============================================================================
+cd ~/asymmetric-routing/www
+python3 -m http.server 8000 --bind 10.10.3.10
+
+
+// on client
+sudo iptables -A OUTPUT -p tcp -d 10.10.3.10 --tcp-flags RST RST -j DROP
+
+# CLIENT VM
+cd ~/asymmetric-routing
+sudo ./client/run-client 'http://10.10.3.10:8000/index.html' -o html-from-client.html --log client-html.log
+echo "html_exit:$?"
+sudo ./client/run-client 'http://10.10.3.10:8000/blob.bin' -o bin-from-client.bin --log client-bin.log
+echo "bin_exit:$?"
+curl -o html-from-curl.html 'http://10.10.3.10:8000/index.html'
+curl -o bin-from-curl.bin 'http://10.10.3.10:8000/blob.bin'
+md5sum html-from-client.html html-from-curl.html
+md5sum bin-from-client.bin bin-from-curl.bin
+
+# SERVER VM, terminal 1 — Ctrl-C to stop Python.
+
+# =============================================================================
+# Your server, then curl, wget, and your client.
+# SERVER VM, terminal 1 (leave it running):
+# =============================================================================
+cd ~/asymmetric-routing
+sudo ./server/run-server -p 8080 -d ./www --log server.log
+
+# CLIENT VM, terminal 1 — start the capture, leave it running, use terminal 2.
+# Ctrl-C this after the download.
+sudo tcpdump -nn -i any 'host 10.10.3.10 and tcp'
+
+# CLIENT VM, terminal 2
+cd ~/asymmetric-routing:
+sudo ./client/run-client 'http://10.10.3.10:8080/blob.bin' -o ours.bin --log ours.log
+echo "ours_exit:$?"
+curl -o curl.bin 'http://10.10.3.10:8080/blob.bin'
+wget -O wget.bin 'http://10.10.3.10:8080/blob.bin'
+md5sum ours.bin curl.bin wget.bin
+
+# SERVER VM — this sum must match the three sums above
+md5sum ~/asymmetric-routing/www/blob.bin
+
+# SERVER VM, terminal 1 — Ctrl-C to stop your server when you are done.

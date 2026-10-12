@@ -1,0 +1,5 @@
+#!/bin/sh
+# Starts the HTTP client from any working directory. Relative -o and --log
+# paths stay relative to the caller's directory.
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec "$root/build/http-client" "$@"
