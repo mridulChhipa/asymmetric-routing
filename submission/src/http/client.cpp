@@ -1,7 +1,9 @@
 #include "client.hpp"
 #include "../tcp/tcp.hpp"
 
+#include <chrono>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <sstream>
 
@@ -11,6 +13,9 @@
 
 namespace
 {
+  // A response that brings no new bytes for this long is given up on.
+  constexpr std::chrono::seconds response_idle_timeout{10};
+
   // ASCII letters only. "Content-Length" and "content-length" compare equal.
   [[nodiscard]] bool equalsIgnoreCase(std::string_view left, std::string_view right)
   {
@@ -276,58 +281,60 @@ std::optional<std::vector<std::byte>> decodeBody(const ResponseHead &head, std::
 
   if (head.chunked)
   {
-    std::size_t pos = 0;
-    while (pos < raw.size())
-    {
-      // Find the end of the line containing the chunk size
-      std::size_t crlf = std::string::npos;
-      for (std::size_t i = pos; i + 1 < raw.size(); ++i)
+    // Offset of the CRLF ending the line that starts at `from`, if it has arrived
+    const auto lineEnd = [raw](std::size_t from) -> std::optional<std::size_t> {
+      for (std::size_t i = from; i + 1 < raw.size(); ++i)
       {
         if (raw[i] == std::byte{'\r'} && raw[i + 1] == std::byte{'\n'})
-        {
-          crlf = i;
-          break;
-        }
+          return i;
       }
-      if (crlf == std::string::npos)
-        return std::nullopt; // Malformed chunked stream
+      return std::nullopt;
+    };
 
-      // Ignore extensions by isolating the hex string up to ';'
-      std::size_t ext_start = crlf;
-      for (std::size_t i = pos; i < crlf; ++i)
-      {
-        if (raw[i] == std::byte{';'})
-        {
-          ext_start = i;
-          break;
-        }
-      }
+    // The body is complete only once the zero-size chunk has arrived
+    std::size_t pos = 0;
+    while (true)
+    {
+      const auto crlf = lineEnd(pos);
+      if (!crlf)
+        return std::nullopt; // Truncated before the chunk size line ended
 
       // Parse hexadecimal chunk size
       std::size_t chunk_size = 0;
-      for (std::size_t i = pos; i < ext_start; ++i)
+      std::size_t i = pos;
+      for (; i < *crlf; ++i)
       {
-        char c = static_cast<char>(raw[i]);
+        const char c = static_cast<char>(raw[i]);
+        std::size_t digit = 0;
         if (c >= '0' && c <= '9')
-          chunk_size = chunk_size * 16 + static_cast<std::size_t>(c - '0');
+          digit = static_cast<std::size_t>(c - '0');
         else if (c >= 'a' && c <= 'f')
-          chunk_size = chunk_size * 16 + static_cast<std::size_t>(c - 'a' + 10);
+          digit = static_cast<std::size_t>(c - 'a' + 10);
         else if (c >= 'A' && c <= 'F')
-          chunk_size = chunk_size * 16 + static_cast<std::size_t>(c - 'A' + 10);
-        else if (c == ' ' || c == '\t') 
-          continue; // safe to ignore trailing whitespace
+          digit = static_cast<std::size_t>(c - 'A' + 10);
         else
-          return std::nullopt; // Invalid hex character
+          break;
+        if (chunk_size > (std::numeric_limits<std::size_t>::max() >> 4))
+          return std::nullopt; // Chunk size does not fit in size_t
+        chunk_size = chunk_size * 16 + digit;
       }
+      if (i == pos)
+        return std::nullopt; // No hex digits
+
+      // Whitespace may follow the size, then an extension from ';' that is ignored
+      while (i < *crlf && (raw[i] == std::byte{' '} || raw[i] == std::byte{'\t'}))
+        ++i;
+      if (i < *crlf && raw[i] != std::byte{';'})
+        return std::nullopt; // Invalid hex character
+
+      pos = *crlf + 2;
 
       // A size of 0 indicates the end of the body
       if (chunk_size == 0)
         break;
 
-      pos = crlf + 2;
-
       // Ensure the buffer actually contains the full chunk plus the trailing \r\n
-      if (pos + chunk_size + 2 > raw.size())
+      if (chunk_size > raw.size() - pos || raw.size() - pos - chunk_size < 2)
         return std::nullopt;
 
       body.insert(body.end(), raw.begin() + pos, raw.begin() + pos + chunk_size);
@@ -336,8 +343,19 @@ std::optional<std::vector<std::byte>> decodeBody(const ResponseHead &head, std::
       // Verify the chunk data ends with \r\n
       if (raw[pos] != std::byte{'\r'} || raw[pos + 1] != std::byte{'\n'})
         return std::nullopt;
-      
+
       pos += 2;
+    }
+
+    // Trailer fields are ignored, but the empty line that ends them must have arrived
+    while (true)
+    {
+      const auto crlf = lineEnd(pos);
+      if (!crlf)
+        return std::nullopt;
+      if (*crlf == pos)
+        break;
+      pos = *crlf + 2;
     }
   }
   else if (head.content_length)
@@ -366,10 +384,17 @@ int writeOutput(const ResponseHead &head, std::span<const std::byte> body, const
     if (!out)
       return 2;
     out.write(reinterpret_cast<const char*>(body.data()), body.size());
+    // Buffered bytes reach the file only on close, so a full disk shows up there
+    out.close();
+    if (!out)
+      return 2;
   }
   else
   {
     std::cout.write(reinterpret_cast<const char*>(body.data()), body.size());
+    std::cout.flush();
+    if (!std::cout)
+      return 2;
   }
 
   if (head.status_code >= 200 && head.status_code <= 299)
@@ -402,19 +427,24 @@ int main(int argc, char *argv[])
     return 2;
 
   std::vector<std::byte> response;
+  bool timed_out = false;
   try
   {
     const std::span<const std::byte> request_bytes{
         reinterpret_cast<const std::byte *>(request.data()), request.size()};
     connection.write(request_bytes);
 
-    // The request carries Connection: close, so the server ends the body by
-    // closing the connection: read until the peer's stream is finished.
+    // The request carries Connection: close, so the server should end the
+    // response by closing the connection. A server that stops sending without
+    // closing must not keep us waiting forever.
     while (true)
     {
-      const auto chunk = connection.read();
+      const auto chunk = connection.read(std::chrono::steady_clock::now() + response_idle_timeout);
       if (chunk.empty())
+      {
+        timed_out = !connection.peerClosed();
         break;
+      }
       response.insert(response.end(), chunk.begin(), chunk.end());
     }
   }
@@ -435,6 +465,14 @@ int main(int argc, char *argv[])
 
   const auto head = parseHeaders(std::string_view(raw).substr(0, split + 4));
   if (!head)
+  {
+    connection.closeConnection();
+    return 2;
+  }
+
+  // A body framed by the close is incomplete when the close never came.
+  // Content-Length and chunked bodies can still be complete without it.
+  if (timed_out && !head->chunked && !head->content_length)
   {
     connection.closeConnection();
     return 2;

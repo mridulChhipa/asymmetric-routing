@@ -387,8 +387,8 @@ try
 
   // The FIN occupies the sequence number after every data byte.
   awaitAcknowledgments();
-  // Peer bytes that arrived while we were sending: deliver what is contiguous
-  // and acknowledge it before our own FIN takes a sequence number.
+  // Peer bytes parked during the handshake and never read: deliver what is
+  // contiguous and acknowledge it before our own FIN takes a sequence number.
   acknowledgeParkedFin();
 
   // Our FIN takes one sequence number
@@ -766,12 +766,14 @@ void TCPConnection::acceptAcknowledgment(const ReceivedPacket &packet)
 
   const auto ack = tcp_header.acknowledgmentNumber();
   const auto progress = static_cast<std::int32_t>(ack - send_base);
-  // An older ACK is stale. One that repeats send_base is a duplicate.
+  // An older ACK is stale. A pure ACK that repeats send_base is a duplicate:
+  // a segment carrying data, SYN or FIN repeats it without signalling a loss.
   if (progress < 0)
     return;
   if (progress == 0)
   {
-    onDuplicateAck();
+    if (packet.segment.payload().empty() && (tcp_header.flags() & (TCPHeader::syn | TCPHeader::fin)) == 0)
+      onDuplicateAck();
     return;
   }
   // The ACK runs past anything we have sent.
@@ -800,16 +802,12 @@ void TCPConnection::acceptAcknowledgment(const ReceivedPacket &packet)
   growWindow(newly);
 }
 
-void TCPConnection::noteReceived(ReceivedPacket packet)
+void TCPConnection::noteReceived(const ReceivedPacket &packet)
 {
   acceptAcknowledgment(packet);
-
-  // Our handshake ACK was lost, so the peer is still answering the SYN.
-  // Payload on that segment is still parked for read().
-  if ((packet.segment.header().flags() & TCPHeader::syn) != 0)
-    sendPacket(send_next, receive_next, TCPHeader::ack);
-
-  parkForReader(std::move(packet));
+  // Bytes and FIN are acknowledged now, not when the next read() runs: the
+  // peer must not wait for its ACK until our whole write is acknowledged.
+  acceptPeerData(packet);
 }
 
 void TCPConnection::parkForReader(ReceivedPacket packet)
@@ -865,8 +863,8 @@ void TCPConnection::awaitAcknowledgments()
     if (send_next != send_base)
       wake = std::min(wake, time_sent + retransmit_interval);
 
-    if (auto packet = receiveFromNetwork(wake))
-      noteReceived(std::move(*packet));
+    if (const auto packet = receiveFromNetwork(wake))
+      noteReceived(*packet);
   }
 
   send_buffer.clear();
@@ -917,7 +915,11 @@ std::vector<std::byte> TCPConnection::read()
 void TCPConnection::acceptPeerSegment(const ReceivedPacket &packet)
 {
   acceptAcknowledgment(packet);
+  acceptPeerData(packet);
+}
 
+void TCPConnection::acceptPeerData(const ReceivedPacket &packet)
+{
   const auto flags = packet.segment.header().flags();
   const auto payload = packet.segment.payload();
   const bool fin = (flags & TCPHeader::fin) != 0;
