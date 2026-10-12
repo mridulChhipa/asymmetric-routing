@@ -203,7 +203,7 @@ class TCPConnection
   // The oldest segment was resent because three duplicate ACKs arrived.
   bool in_fast_recovery = false;
 
-  // Payload and FIN segments that arrived while we were sending. receive()
+  // Payload and FIN segments that arrived during the handshake. receive()
   // returns them first, and read() is what turns them into in-order bytes.
   std::vector<ReceivedPacket> pending_for_reader;
 
@@ -244,8 +244,8 @@ class TCPConnection
   void retransmitOldest();
   // Moves send_base forward for a cumulative ACK of bytes we sent.
   void acceptAcknowledgment(const ReceivedPacket &packet);
-  // Accounts for an ACK. A repeated SYN is answered; payload is parked for T11.
-  void noteReceived(ReceivedPacket packet);
+  // A segment that arrived while we were sending: its ACK, then its payload and FIN.
+  void noteReceived(const ReceivedPacket &packet);
   // Parks a segment that carries payload or FIN.
   void parkForReader(ReceivedPacket packet);
   // Feeds parked segments through the receive buffer and drops them from the park.
@@ -253,8 +253,11 @@ class TCPConnection
   // Retransmits until every buffered byte has been acknowledged.
   void awaitAcknowledgments();
 
-  // Places payload and FIN from one accepted segment, then acknowledges it.
+  // Accounts for the ACK of one accepted segment, then calls acceptPeerData.
   void acceptPeerSegment(const ReceivedPacket &packet);
+  // Places payload and FIN from one accepted segment, then acknowledges it.
+  // A repeated SYN with no payload is answered with the handshake ACK.
+  void acceptPeerData(const ReceivedPacket &packet);
   // Keeps the bytes of `data` that fall inside the receive window.
   void keepPayload(std::uint32_t seq, std::span<const std::byte> data);
   // Appends every contiguous buffered byte to in_order and consumes an in-order FIN.
