@@ -25,7 +25,6 @@ iface_of() { ip -o -4 addr show | awk -v ip="$1" '{ split($4, a, "/"); if (a[1] 
 IF_A=$(iface_of 10.10.1.10)
 IF_D=$(iface_of 10.10.4.2)
 [[ -n $IF_A && -n $IF_D ]] || { echo "LAN A or Link D address missing: run netcfg/client.sh first" >&2; exit 1; }
-[[ -x $REPO/build/http-client ]] || make -C "$REPO" || exit 1
 
 OUT="$T/results/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT/server"
@@ -117,6 +116,33 @@ fetch() {
   finish "$name" curl "$url" "$file" "http=$code" "$([[ $code == 200 ]] && echo yes)" "$t0" "$t1"
 }
 
+# expect NAME PATH STATUS [FILE [TYPE]]: GET PATH from this repository's server and expect
+# STATUS; with FILE, the body must be that docroot file, and with TYPE, the Content-Type.
+expect() {
+  local name=$1 path=$2 want=$3 file=${4:-} type=${5:-}
+  local body="$OUT/$name.body" bare=${2%%\?*} got code ctype verdict=PASS notes=""
+  got=$(curl -sS --path-as-is --max-time 30 -o "$body" -w '%{http_code} %{content_type}' \
+    "http://$SERVER:8080$path" 2>> "$OUT/paths.stderr")
+  code=${got%% *}
+  ctype=${got#* }
+  [[ $code == "$want" ]] || verdict=FAIL
+  if [[ -n $file && $(md5sum < "$body" 2> /dev/null | cut -d' ' -f1) != "$(want_md5 "$file")" ]]; then
+    verdict=FAIL
+    notes+=", wrong body"
+  fi
+  if [[ -n $type && $ctype != "$type" ]]; then
+    verdict=FAIL
+    notes+=", Content-Type '$ctype'"
+  fi
+  record "$(printf '%-4s %-12s %-32s %2d chars  HTTP %s (want %s)%s' \
+    "$verdict" "$name" "$path" "${#bare}" "$code" "$want" "$notes")"
+  rm -f "$body"
+}
+
+# Every run, so that a pulled source change is compiled; make skips what is up to date.
+make -C "$REPO" > "$OUT/make.log" 2>&1 || { cat "$OUT/make.log" >&2; exit 1; }
+[[ -z ${SUDO_USER:-} ]] || chown -R "$SUDO_USER:" "$REPO/build"
+
 # The kernel has no socket for this client's ports and would reset the server's replies.
 iptables -C OUTPUT -p tcp --sport 61000:65535 --tcp-flags RST RST -j DROP 2> /dev/null ||
   iptables -A OUTPUT -p tcp --sport 61000:65535 --tcp-flags RST RST -j DROP
@@ -153,6 +179,31 @@ phase "Clean transfers: baselines for the loss tests"
 ours  clean-C-ours-py   "http://$SERVER:8000/big.bin" big.bin
 fetch clean-D-curl-ours "http://$SERVER:8080/big.bin" big.bin
 ours  clean-E-ours-ours "http://$SERVER:8080/big.bin" big.bin
+
+phase "Request paths of 16 characters and more, this repository's server, clean"
+expect short-index  /index.html                      200 index.html text/html
+expect path-15      /abcdefghij.txt                  200 abcdefghij.txt text/plain
+expect path-16      /abcdefghijk.txt                 200 abcdefghijk.txt text/plain
+expect path-17      /abcdefghijkl.txt                200 abcdefghijkl.txt text/plain
+expect path-29      /subdirectory/longer-name.txt    200 subdirectory/longer-name.txt text/plain
+expect png-24       /images/some-picture.png         200 images/some-picture.png image/png
+expect dir-slash    /a-longer-directory/             200 a-longer-directory/index.html text/html
+expect dir-noslash  /a-longer-directory              200 a-longer-directory/index.html text/html
+expect query        '/abcdefghijk.txt?query=ignored' 200 abcdefghijk.txt text/plain
+expect missing-30   /subdirectory/missing-file.txt   404
+expect parent-31    /subdirectory/../abcdefghij.txt  403
+expect parent-21    /../../abcdefghij.txt            403
+# HEAD gives the headers GET would, without a body.
+size=$(curl -s --max-time 30 "http://$SERVER:8000/subdirectory/longer-name.txt" | wc -c)
+headers=$(curl -sS -I --max-time 30 "http://$SERVER:8080/subdirectory/longer-name.txt" 2>> "$OUT/paths.stderr" | tr -d '\r')
+code=$(awk 'NR == 1 { print $2 }' <<< "$headers")
+length=$(awk -F': *' 'tolower($1) == "content-length" { print $2 }' <<< "$headers")
+verdict=FAIL
+[[ $code == 200 && $length == "$size" ]] && verdict=PASS
+record "$(printf '%-4s %-12s %-32s %2d chars  HTTP %s, Content-Length %s (want 200, %s)' \
+  "$verdict" head-29 "HEAD /subdirectory/longer-name.txt" 29 "$code" "$length" "$size")"
+fetch long-curl-ours "http://$SERVER:8080/a-very-large-file-name.bin" a-very-large-file-name.bin
+ours  long-ours-ours "http://$SERVER:8080/a-very-large-file-name.bin" a-very-large-file-name.bin
 
 phase "B1, B2: packet logs and tcpdump captures, clean"
 capture_start "$OUT/b1-client.pcap" any "tcp and host $SERVER and (port 8000 or port 8082)"
@@ -200,17 +251,11 @@ else
 fi
 shaping_off
 
-phase "Suspected bugs from reading the code, clean"
-for path in /subdir/ /abcdefghij.txt /abcdefghijk.txt /subdirectory/longer-name.txt; do
-  for port in 8000 8080; do
-    code=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "http://$SERVER:$port$path")
-    record "$(printf 'PATH port %s  %-30s %2d chars -> HTTP %s' "$port" "$path" "${#path}" "$code")"
-  done
-done
+phase "Known and not fixed: a --log file that cannot be opened"
 timeout 30 "$REPO/client/run-client" "http://$SERVER:8000/index.html" -o "$OUT/logpath.body" \
   --log /nonexistent-dir/client.log 2> "$OUT/logpath.stderr"
 rc=$?
-record "LOGPATH run-client --log /nonexistent-dir/client.log -> exit $rc (the handout asks for 2)"
+record "INFO run-client --log /nonexistent-dir/client.log -> exit $rc (the handout asks for 2; no test in the log covers it)"
 rm -f "$OUT/logpath.body"
 
 phase "Server-side files"

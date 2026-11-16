@@ -137,7 +137,7 @@ namespace
       return {501, "Not Implemented", "text/html", htmlBody(501, "Not Implemented")};
 
     const auto query = request.target.find('?');
-    const std::string_view path = request.target.substr(0, query);
+    const std::string_view path = std::string_view{request.target}.substr(0, query);
     if (hasParentSegment(path))
       return {403, "Forbidden", "text/html", htmlBody(403, "Forbidden")};
 

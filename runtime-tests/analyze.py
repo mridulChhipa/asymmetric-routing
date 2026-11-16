@@ -176,12 +176,25 @@ def check_b2(results):
 
 
 def acked_bytes(packets):
-    """Per client flow: [(time, bytes acknowledged so far)], one entry per increase."""
+    """Per client flow: [(time, bytes acknowledged so far)], one entry per increase.
+
+    Only flows whose SYN is in the capture count: a connection from an earlier
+    test can still be resending its FIN.
+    """
     flows = collections.OrderedDict()
     for p in packets:
-        if p.src != CLIENT or p.dst != SERVER or not p.flags & 0x10:
+        if p.src != CLIENT or p.dst != SERVER:
             continue
-        flow = flows.setdefault((p.sport, p.dport), {'base': p.ack, 'steps': []})
+        key = (p.sport, p.dport)
+        if key not in flows:
+            if not p.flags & 0x02:
+                continue
+            flows[key] = {'base': None, 'steps': []}
+        flow = flows[key]
+        if not p.flags & 0x10:
+            continue
+        if flow['base'] is None:
+            flow['base'] = p.ack
         done = (p.ack - flow['base']) & 0xffffffff
         if done < 1 << 31 and (not flow['steps'] or done > flow['steps'][-1][1]):
             flow['steps'].append((p.ts, done))

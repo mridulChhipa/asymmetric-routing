@@ -29,15 +29,21 @@ if pgrep -f build/http-server > /dev/null; then
   exit 1
 fi
 
-[[ -x $REPO/build/http-server ]] || make -C "$REPO"
+mkdir -p "$WWW/subdir" "$WWW/subdirectory" "$WWW/a-longer-directory" "$WWW/images" "$RES"
 
-mkdir -p "$WWW/subdir" "$WWW/subdirectory" "$RES"
+# Every run, so that a pulled source change is compiled; make skips what is up to date.
+make -C "$REPO" > "$RES/make.log" 2>&1 || { cat "$RES/make.log" >&2; exit 1; }
+if [[ -n ${SUDO_USER:-} ]]; then chown -R "$SUDO_USER:" "$REPO/build"; fi
+
 printf '%s\n' '<!doctype html><html><body><h1>runtime tests</h1></body></html>' > "$WWW/index.html"
 printf '%s\n' '<!doctype html><html><body><h1>subdir</h1></body></html>' > "$WWW/subdir/index.html"
-# Request paths of 15, 16 and 29 characters
+printf '%s\n' '<!doctype html><html><body><h1>a longer directory</h1></body></html>' > "$WWW/a-longer-directory/index.html"
+# Request paths of 15, 16, 17, 24 and 29 characters
 echo 'fifteen' > "$WWW/abcdefghij.txt"
 echo 'sixteen' > "$WWW/abcdefghijk.txt"
+echo 'seventeen' > "$WWW/abcdefghijkl.txt"
 echo 'twenty-nine' > "$WWW/subdirectory/longer-name.txt"
+head -c 2048 /dev/urandom > "$WWW/images/some-picture.png"
 # Random files, kept between runs unless their size changes
 for spec in "big.bin $BIG_MB" "huge.bin $HUGE_MB"; do
   read -r name mb <<< "$spec"
@@ -46,8 +52,11 @@ for spec in "big.bin $BIG_MB" "huge.bin $HUGE_MB"; do
     head -c "$bytes" /dev/urandom > "$WWW/$name"
   fi
 done
+# big.bin again under a 27-character name, as a test's large file might be called
+ln -sfn big.bin "$WWW/a-very-large-file-name.bin"
 (cd "$WWW" && md5sum index.html subdir/index.html big.bin huge.bin abcdefghij.txt abcdefghijk.txt \
-  subdirectory/longer-name.txt > MD5SUMS)
+  abcdefghijkl.txt subdirectory/longer-name.txt a-longer-directory/index.html images/some-picture.png \
+  a-very-large-file-name.bin > MD5SUMS)
 
 # The kernel has no socket on these ports and would reset every connection.
 RST_RULE=(OUTPUT -p tcp --sport 8080:8082 --tcp-flags RST RST -j DROP)
@@ -89,6 +98,8 @@ PIDS+=($!)
   iptables -S OUTPUT
   tc qdisc show dev "$IF_C"
   sysctl net.ipv4.tcp_congestion_control
+  grep -n 'const std::string_view path' "$REPO/src/http/server.cpp"
+  ls -l --time-style=full-iso "$REPO/build/http-server"
   cat "$WWW/MD5SUMS"
 ) > "$RES/server-info.txt" 2>&1
 
